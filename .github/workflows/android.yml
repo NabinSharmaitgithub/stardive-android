@@ -32,6 +32,9 @@ jobs:
       - name: Unit tests
         run: gradle testDebugUnitTest --no-daemon
 
+      - name: Reset debug keystore
+        run: rm -f ~/.android/debug.keystore
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
