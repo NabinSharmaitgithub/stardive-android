@@ -1,0 +1,37 @@
+name: Bug report
+description: Something broke in Stardive for Android
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you said/did, what Stardive did, what you expected.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      placeholder: e.g. 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone + Android version
+      placeholder: e.g. Redmi 13C 5G, Android 14 / HyperOS
+    validations:
+      required: true
+  - type: dropdown
+    id: voice
+    attributes:
+      label: Voice input used
+      options: [Automatic, Soniox Realtime, Android Speech, Typed command]
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: >
+        Settings → Diagnostics → Recent taps (copy the relevant lines).
+        NEVER paste API keys.

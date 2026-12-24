@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Original Stardive (iOS)
+    url: https://github.com/DanielOu1208/stardive
+    about: The upstream iPhone project this is a port of.

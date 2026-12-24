@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest an improvement (parity with the original iOS Stardive is the goal)
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should Stardive do?
+    validations:
+      required: true
+  - type: textarea
+    id: original
+    attributes:
+      label: Does the original iOS Stardive do this?
+      description: Link or describe the original behaviour if it exists.

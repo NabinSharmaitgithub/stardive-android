@@ -1,0 +1,27 @@
+# Android / Gradle
+*.iml
+.gradle/
+.kotlin/
+local.properties
+/.idea/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing — never commit keystores or passwords
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Build outputs — APKs ship as GitHub Release assets, not in git
+*.apk
+*.aab
+*.apks
+
+# Misc
+.DS_Store
+*.log
+!gradle/wrapper/gradle-wrapper.jar

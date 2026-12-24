@@ -1,0 +1,219 @@
+package com.nabin.stardive
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.nabin.stardive.app.AccessibilityDisclosureDialog
+import com.nabin.stardive.app.ContentView
+import com.nabin.stardive.app.PrivacyView
+import com.nabin.stardive.app.LoginView
+import com.nabin.stardive.app.SettingsView
+import com.nabin.stardive.app.VerifyEmailView
+import com.nabin.stardive.core.auth.AuthController
+import com.nabin.stardive.core.auth.AuthGate
+import com.nabin.stardive.core.auth.GateState
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import com.nabin.stardive.app.SetupActions
+import com.nabin.stardive.app.SetupStatus
+import com.nabin.stardive.app.StardiveTheme
+import com.nabin.stardive.core.agentloop.AgentController
+import com.nabin.stardive.core.runnerclient.StardiveAccessibilityService
+import com.nabin.stardive.core.speech.TalkSession
+import com.nabin.stardive.shared.AgentState
+import com.nabin.stardive.shared.DisclosureGate
+import com.nabin.stardive.shared.DiagnosticsLog
+import com.nabin.stardive.shared.SettingsStore
+import com.nabin.stardive.widgets.OverlayService
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var store: SettingsStore
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = SettingsStore(this)
+        AuthController.init(this)
+
+        setContent {
+            StardiveTheme {
+                val authUser by AuthController.user.collectAsState()
+                val agentState by AgentState.state.collectAsState()
+                val diagnostics by DiagnosticsLog.entries.collectAsState()
+                val lastError by DiagnosticsLog.lastError.collectAsState()
+                var settings by remember { mutableStateOf(store.load()) }
+                var showingSettings by remember { mutableStateOf(false) }
+                var showingDisclosure by remember { mutableStateOf(false) }
+                var showingPrivacy by remember { mutableStateOf(false) }
+                var setup by remember { mutableStateOf(currentSetup()) }
+
+                val permissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { setup = currentSetup() }
+
+                // Refresh live permission status whenever we return to the app
+                // (e.g. after toggling Accessibility in system Settings).
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            setup = currentSetup()
+                            settings = store.load()
+                            // Pick up email verification done in the inbox.
+                            if (AuthGate.evaluate(AuthController.currentUserInfo()) ==
+                                GateState.NEEDS_VERIFICATION
+                            ) {
+                                lifecycleScope.launch { AuthController.reloadUser() }
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
+                val setupActions = SetupActions(
+                    microphone = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    },
+                    accessibility = {
+                        // Prominent disclosure + explicit consent before
+                        // sending the user to Accessibility settings.
+                        val accepted = if (store.accessibilityDisclosureAccepted()) {
+                            DisclosureGate.CURRENT_VERSION
+                        } else 0
+                        when (DisclosureGate.nextStep(
+                            accepted, StardiveAccessibilityService.isEnabled()
+                        )) {
+                            DisclosureGate.NextStep.SHOW_DISCLOSURE ->
+                                showingDisclosure = true
+                            DisclosureGate.NextStep.OPEN_ACCESSIBILITY_SETTINGS ->
+                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                    },
+                    overlay = {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    },
+                    notifications = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            permissionLauncher.launch(
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                            )
+                        } else {
+                            startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            )
+                        }
+                    },
+                    apiKey = { showingSettings = true }
+                )
+
+                // Required login gate: Talk is unreachable signed out
+                // (and TalkSession/AgentController enforce it too).
+                val gate = AuthGate.evaluate(authUser)
+                if (gate == GateState.SIGNED_OUT) {
+                    LoginView()
+                } else if (gate == GateState.NEEDS_VERIFICATION && authUser != null) {
+                    VerifyEmailView(authUser!!)
+                } else if (showingPrivacy) {
+                    PrivacyView(onDone = { showingPrivacy = false })
+                } else if (showingSettings) {
+                    SettingsView(
+                        settings = settings,
+                        store = store,
+                        setup = setup,
+                        setupActions = setupActions,
+                        diagnostics = diagnostics,
+                        lastError = lastError,
+                        onSettingsChange = { updated ->
+                            settings = updated
+                            store.save(updated)
+                        },
+                        authUser = authUser,
+                        onSignOut = {
+                            showingSettings = false
+                            lifecycleScope.launch { AuthController.signOut(this@MainActivity) }
+                        },
+                        onClearDiagnostics = { DiagnosticsLog.clear() },
+                        onOpenPrivacy = { showingPrivacy = true },
+                        onOpenUrl = { url ->
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        },
+                        onDone = {
+                            showingSettings = false
+                            setup = currentSetup()
+                        }
+                    )
+                } else {
+                    ContentView(
+                        state = agentState,
+                        settings = settings,
+                        setup = setup,
+                        setupActions = setupActions,
+                        onSettingsChange = { updated ->
+                            settings = updated
+                            store.save(updated)
+                        },
+                        onOpenSettings = { showingSettings = true },
+                        onTalkToggle = {
+                            when {
+                                agentState.sessionActive -> TalkSession.stopSession("Stopped")
+                                agentState.running -> AgentController.stop(this, "Stopped")
+                                !setup.microphone -> permissionLauncher.launch(
+                                    arrayOf(Manifest.permission.RECORD_AUDIO)
+                                )
+                                else -> TalkSession.start(this)
+                            }
+                        },
+                        onRunText = { command -> AgentController.run(this, command) }
+                    )
+                }
+
+                if (showingDisclosure) {
+                    AccessibilityDisclosureDialog(
+                        onConsent = {
+                            store.setAccessibilityDisclosureAccepted()
+                            showingDisclosure = false
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                        onDecline = { showingDisclosure = false }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun currentSetup(): SetupStatus = SetupStatus(
+        microphone = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED,
+        accessibility = StardiveAccessibilityService.isEnabled(),
+        overlay = OverlayService.canDrawOverlays(this),
+        notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
+        apiKey = store.hasApiKey()
+    )
+}

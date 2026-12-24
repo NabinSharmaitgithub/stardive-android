@@ -1,0 +1,55 @@
+{
+  "project_info": {
+    "project_number": "366671646431",
+    "project_id": "stardive-android-nabin",
+    "storage_bucket": "stardive-android-nabin.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:366671646431:android:0daea11c7231b3eb3a236a",
+        "android_client_info": {
+          "package_name": "com.nabin.stardive"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "366671646431-bg2j6kbt7oj1vk2s0n9ef0qsmn9v6o6m.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.nabin.stardive",
+            "certificate_hash": "f802fd17bf334f488a267f5914eede77df205569"
+          }
+        },
+        {
+          "client_id": "366671646431-fimmvv8ra89qt8fo7ordvdqbcfdb8q82.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.nabin.stardive",
+            "certificate_hash": "34d560643fe99c8a3135115cec29d5a2731c012c"
+          }
+        },
+        {
+          "client_id": "366671646431-sp0bn18gfnl899fkg6ms8am4i9c3n86f.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCrzwXLH5UkYDYhK1M3tX2CvTH8PMFHoGw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "366671646431-sp0bn18gfnl899fkg6ms8am4i9c3n86f.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,0 +1,302 @@
+package com.nabin.stardive.core.runnerclient
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.util.Base64
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.nabin.stardive.shared.DiagnosticsLog
+import com.nabin.stardive.core.actionmodels.ScreenElement
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
+
+/**
+ * The "runner": reads the screen as numbered elements, takes screenshots
+ * (API 30+), and performs taps / typing / swipes via gestures.
+ */
+class StardiveAccessibilityService : AccessibilityService() {
+
+    @Volatile var foregroundPackage: String? = null
+        private set
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        DiagnosticsLog.log("Accessibility service connected")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            event.packageName?.toString()?.let { foregroundPackage = it }
+        }
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    // ---------- Screen reading ----------
+
+    fun collectElements(maxElements: Int = 120): List<ScreenElement> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val found = mutableListOf<ScreenElement>()
+        val seen = mutableSetOf<String>()
+
+        fun kindOf(node: AccessibilityNodeInfo): String {
+            val cls = node.className?.toString() ?: ""
+            return when {
+                node.isEditable || cls.contains("EditText") -> "input"
+                cls.contains("Button") -> "button"
+                cls.contains("Image") -> "image"
+                cls.contains("CheckBox") || cls.contains("Switch") || cls.contains("Radio") -> "toggle"
+                cls.contains("TextView") -> "text"
+                else -> "other"
+            }
+        }
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || found.size >= maxElements) return
+            val label = (node.text?.toString()?.trim().takeUnless { it.isNullOrBlank() }
+                ?: node.contentDescription?.toString()?.trim())
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val visible = node.isVisibleToUser && bounds.width() > 0 && bounds.height() > 0
+            val interesting = visible && !label.isNullOrBlank() &&
+                (node.isClickable || node.isEditable || node.isLongClickable ||
+                    kindOf(node) in setOf("button", "input", "text", "toggle"))
+            if (interesting) {
+                val key = "$label|${bounds.centerX()},${bounds.centerY()}"
+                if (seen.add(key)) {
+                    found += ScreenElement(
+                        index = found.size + 1,
+                        label = label!!,
+                        kind = kindOf(node),
+                        clickable = node.isClickable || node.isLongClickable,
+                        editable = node.isEditable,
+                        centerX = bounds.centerX(),
+                        centerY = bounds.centerY(),
+                        left = bounds.left, top = bounds.top,
+                        right = bounds.right, bottom = bounds.bottom
+                    )
+                }
+            }
+            for (i in 0 until node.childCount) {
+                visit(node.getChild(i), depth + 1)
+                if (found.size >= maxElements) break
+            }
+        }
+
+        visit(root, 0)
+        return found
+    }
+
+    /** JPEG screenshot as base64, scaled down; null on API < 30 or failure. */
+    suspend fun screenshotBase64(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return suspendCancellableCoroutine { cont ->
+            runCatching {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            val bitmap = runCatching {
+                                Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                                    ?.copy(Bitmap.Config.ARGB_8888, false)
+                            }.getOrNull()
+                            result.hardwareBuffer.close()
+                            if (bitmap == null) {
+                                if (cont.isActive) cont.resume(null)
+                                return
+                            }
+                            val scaled = if (bitmap.width > 720) {
+                                val ratio = 720f / bitmap.width
+                                Bitmap.createScaledBitmap(
+                                    bitmap, 720, (bitmap.height * ratio).toInt(), true
+                                )
+                            } else bitmap
+                            val out = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                            if (cont.isActive) {
+                                cont.resume(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                )
+            }.onFailure { if (cont.isActive) cont.resume(null) }
+        }
+    }
+
+    // ---------- Gestures ----------
+
+    private suspend fun gesture(path: Path, durationMs: Long): Boolean =
+        suspendCancellableCoroutine { cont ->
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+                .build()
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(g: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+                    override fun onCancelled(g: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+            if (!dispatched && cont.isActive) cont.resume(false)
+        }
+
+    suspend fun tap(x: Int, y: Int): Boolean {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        return gesture(path, 80)
+    }
+
+    suspend fun longPress(x: Int, y: Int): Boolean {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        return gesture(path, 650)
+    }
+
+    suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 350): Boolean {
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
+        }
+        return gesture(path, durationMs)
+    }
+
+    fun displaySize(): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    suspend fun swipeDirection(direction: String): Boolean {
+        val (w, h) = displaySize()
+        val cx = w / 2
+        val cy = h / 2
+        return when (direction) {
+            "up" -> swipe(cx, (h * 0.75).toInt(), cx, (h * 0.30).toInt())
+            "down" -> swipe(cx, (h * 0.30).toInt(), cx, (h * 0.75).toInt())
+            "left" -> swipe((w * 0.85).toInt(), cy, (w * 0.15).toInt(), cy)
+            "right" -> swipe((w * 0.15).toInt(), cy, (w * 0.85).toInt(), cy)
+            else -> false
+        }
+    }
+
+    suspend fun scrollDirection(direction: String): Boolean {
+        // Scrolling content down = swipe up, and vice versa.
+        return swipeDirection(if (direction == "down") "up" else "down")
+    }
+
+    // ---------- Typing ----------
+
+    /**
+     * Type into the focused editable node via ACTION_SET_TEXT (appending to
+     * existing text), falling back to clipboard paste. Returns success.
+     */
+    fun typeText(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = findFocusedEditable(root) ?: findFirstEditable(root)
+        if (focused != null) {
+            val existing = focused.text?.toString().orEmpty()
+            val combined = if (existing.isBlank() || existing == focused.hintText?.toString()) {
+                text
+            } else {
+                existing + text
+            }
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined
+                )
+            }
+            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+            // Paste fallback.
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("stardive", text))
+            if (focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+        }
+        return false
+    }
+
+    fun pressEnter(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val root = rootInActiveWindow ?: return false
+        val focused = findFocusedEditable(root) ?: return false
+        return focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+    }
+
+    private fun findFocusedEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isFocused && node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            findFocusedEditable(node.getChild(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && node.isVisibleToUser) {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            findFirstEditable(node.getChild(i))?.let { return it }
+        }
+        return null
+    }
+
+    // ---------- Global actions & app launching ----------
+
+    fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+    fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun goRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+
+    /** Launch an app by (partial, case-insensitive) display name. */
+    fun openAppByName(name: String): Boolean {
+        val pm: PackageManager = packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(intent, 0)
+        val wanted = name.trim().lowercase()
+        val match = apps.firstOrNull {
+            it.loadLabel(pm).toString().lowercase() == wanted
+        } ?: apps.firstOrNull {
+            it.loadLabel(pm).toString().lowercase().contains(wanted)
+        } ?: apps.firstOrNull {
+            wanted.contains(it.loadLabel(pm).toString().lowercase())
+        } ?: return false
+        val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(launch)
+        return true
+    }
+
+    companion object {
+        @Volatile var instance: StardiveAccessibilityService? = null
+            private set
+
+        fun isEnabled(): Boolean = instance != null
+    }
+}

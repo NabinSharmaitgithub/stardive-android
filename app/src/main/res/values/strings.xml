@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Stardive</string>
+    <string name="accessibility_description">Stardive reads the screen and performs taps, typing and swipes you ask for by voice. It only acts while a command you started is running, and you can stop it any time from the floating pill.</string>
+</resources>
