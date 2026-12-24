@@ -23,6 +23,12 @@ sealed class AgentAction {
     /** Original's `confirm "<what>"`: announce a risky action before it. */
     data class Confirm(val what: String) : AgentAction()
     data class Speak(val text: String) : AgentAction()
+    data class Zoom(val zoomIn: Boolean) : AgentAction()
+    data class Volume(val direction: String) : AgentAction() // up/down/mute
+    data class Flashlight(val on: Boolean) : AgentAction()
+    object Next : AgentAction()
+    object Previous : AgentAction()
+    object RepeatLast : AgentAction()
     data class Done(val summary: String) : AgentAction()
     data class Fail(val reason: String) : AgentAction()
 
@@ -44,6 +50,12 @@ sealed class AgentAction {
         is Wait -> "Wait ${millis / 1000.0}s"
         is Confirm -> "Confirm: $what"
         is Speak -> "Say \"$text\""
+        is Zoom -> if (zoomIn) "Zoom in" else "Zoom out"
+        is Volume -> "Volume $direction"
+        is Flashlight -> if (on) "Flashlight on" else "Flashlight off"
+        Next -> "Next"
+        Previous -> "Previous"
+        RepeatLast -> "Again"
         is Done -> "Done: $summary"
         is Fail -> "Failed: $reason"
     }
@@ -98,7 +110,7 @@ object ActionParser {
                 else -> null
             }
             "scroll" -> when (parts.getOrNull(1)) {
-                "up", "down" -> AgentAction.Scroll(parts[1])
+                "up", "down", "left", "right" -> AgentAction.Scroll(parts[1])
                 else -> AgentAction.Scroll("down")
             }
             "open", "launch" -> AgentAction.OpenApp(unquote(rest)).takeIf { it.name.isNotBlank() }
@@ -119,6 +131,10 @@ object ActionParser {
             }
             "confirm" -> AgentAction.Confirm(unquote(rest).ifBlank { "risky action" })
             "speak", "say" -> AgentAction.Speak(unquote(rest))
+            "zoom" -> AgentAction.Zoom(parts.getOrNull(1) != "out")
+            "next" -> AgentAction.Next
+            "previous", "prev" -> AgentAction.Previous
+            "again" -> AgentAction.RepeatLast
             "done", "complete", "finished" -> AgentAction.Done(unquote(rest).ifBlank { "Done" })
             "fail", "failed", "give-up", "giveup" -> AgentAction.Fail(unquote(rest).ifBlank { "Could not complete" })
             else -> null
@@ -151,7 +167,21 @@ object LocalCommands {
     }
 
     fun match(transcript: String): AgentAction? {
-        return when (normalised(transcript)) {
+        val n = normalised(transcript)
+        // Parameterised instant commands (Freefall grammar): whole
+        // utterance forms only, so model tasks still reach the model.
+        when {
+            n.startsWith("open ") && n.split(" ").size <= 4 ->
+                return AgentAction.OpenApp(n.removePrefix("open ").trim())
+            n.startsWith("type ") ->
+                return AgentAction.TypeText(transcript.trim().substring(5).trim())
+            n.startsWith("press ") -> when (n.removePrefix("press ").trim()) {
+                "enter", "return" -> return AgentAction.Enter
+                "back" -> return AgentAction.Back
+                "home" -> return AgentAction.Home
+            }
+        }
+        return when (n) {
             "stop", "cancel", "stop it", "cancel it", "cancel that",
             "never mind", "nevermind" -> AgentAction.Fail("__stop__")
             "home", "go home" -> AgentAction.Home
@@ -159,6 +189,26 @@ object LocalCommands {
             "scroll down" -> AgentAction.Scroll("down")
             "scroll up" -> AgentAction.Scroll("up")
             "recents", "recent apps", "show recents" -> AgentAction.Recents
+            "scroll left" -> AgentAction.Scroll("left")
+            "scroll right" -> AgentAction.Scroll("right")
+            "swipe up" -> AgentAction.Swipe("up")
+            "swipe down" -> AgentAction.Swipe("down")
+            "swipe left" -> AgentAction.Swipe("left")
+            "swipe right" -> AgentAction.Swipe("right")
+            "next", "next tab", "next page" -> AgentAction.Next
+            "previous", "previous tab", "previous page", "prev" -> AgentAction.Previous
+            "zoom in" -> AgentAction.Zoom(true)
+            "zoom out" -> AgentAction.Zoom(false)
+            "click", "tap" -> AgentAction.TapPoint(-1, -1) // centre, resolved by executor
+            "enter", "press enter" -> AgentAction.Enter
+            "volume up", "louder" -> AgentAction.Volume("up")
+            "volume down", "quieter" -> AgentAction.Volume("down")
+            "mute", "volume mute" -> AgentAction.Volume("mute")
+            "flashlight on", "torch on", "turn on flashlight", "turn on the flashlight" ->
+                AgentAction.Flashlight(true)
+            "flashlight off", "torch off", "turn off flashlight", "turn off the flashlight" ->
+                AgentAction.Flashlight(false)
+            "again", "a little more", "repeat", "do it again" -> AgentAction.RepeatLast
             else -> null
         }
     }

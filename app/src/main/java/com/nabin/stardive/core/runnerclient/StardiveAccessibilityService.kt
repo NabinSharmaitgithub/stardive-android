@@ -31,6 +31,11 @@ class StardiveAccessibilityService : AccessibilityService() {
     @Volatile var foregroundPackage: String? = null
         private set
 
+    /** Change-gated screen: bumps on window/content changes so the
+     *  agent loop can wait for a real change instead of polling. */
+    @Volatile var contentChangeCount: Long = 0
+        private set
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -38,8 +43,12 @@ class StardiveAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            event.packageName?.toString()?.let { foregroundPackage = it }
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                event.packageName?.toString()?.let { foregroundPackage = it }
+                contentChangeCount++
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> contentChangeCount++
         }
     }
 
@@ -71,6 +80,11 @@ class StardiveAccessibilityService : AccessibilityService() {
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 40 || found.size >= maxElements) return
+            // Password/secure fields are never read (Freefall rule).
+            if (node.isPassword) {
+                for (i in 0 until node.childCount) visit(node.getChild(i), depth + 1)
+                return
+            }
             val label = (node.text?.toString()?.trim().takeUnless { it.isNullOrBlank() }
                 ?: node.contentDescription?.toString()?.trim())
             val bounds = Rect()
@@ -206,7 +220,38 @@ class StardiveAccessibilityService : AccessibilityService() {
 
     suspend fun scrollDirection(direction: String): Boolean {
         // Scrolling content down = swipe up, and vice versa.
-        return swipeDirection(if (direction == "down") "up" else "down")
+        return when (direction) {
+            "down" -> swipeDirection("up")
+            "up" -> swipeDirection("down")
+            "left" -> swipeDirection("right")
+            "right" -> swipeDirection("left")
+            else -> false
+        }
+    }
+
+    /** Two-finger pinch for zoom in/out. */
+    suspend fun zoom(zoomIn: Boolean): Boolean {
+        val (w, h) = displaySize()
+        val cx = w / 2f; val cy = h / 2f
+        val near = w * 0.08f; val far = w * 0.32f
+        val (a1, a2) = if (zoomIn) near to far else far to near
+        val p1 = Path().apply { moveTo(cx - a1, cy); lineTo(cx - a2, cy) }
+        val p2 = Path().apply { moveTo(cx + a1, cy); lineTo(cx + a2, cy) }
+        return suspendCancellableCoroutine { cont ->
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p1, 0, 350))
+                .addStroke(GestureDescription.StrokeDescription(p2, 0, 350))
+                .build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) {
+                    if (cont.isActive) cont.resume(true)
+                }
+                override fun onCancelled(g: GestureDescription?) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }, null)
+            if (!dispatched && cont.isActive) cont.resume(false)
+        }
     }
 
     // ---------- Typing ----------

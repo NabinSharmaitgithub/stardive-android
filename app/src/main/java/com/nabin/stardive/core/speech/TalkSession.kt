@@ -38,6 +38,8 @@ object TalkSession {
     /** Local command already fired from a partial; its final is a repeat. */
     private var firedPartialCommand: String? = null
     private var stopping = false
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var audioFocusRequest: android.media.AudioFocusRequest? = null
 
     val isActive: Boolean get() = logic.isActive
 
@@ -90,6 +92,8 @@ object TalkSession {
             )
         }
         DiagnosticsLog.log("Talk session started (${engine.title})")
+        acquireWakeLock(ctx)
+        requestAudioFocus(ctx)
 
         // Foreground service (microphone type) + floating pill, so the
         // session survives leaving the app.
@@ -114,6 +118,7 @@ object TalkSession {
                 androidSpeech = AndroidSpeechRecognizer(
                     context = ctx,
                     languageTag = settings.voiceLanguage,
+                    preferOffline = settings.preferOfflineVoice,
                     listener = speechListener
                 ).also { it.start() }
             }
@@ -125,6 +130,8 @@ object TalkSession {
         if (stopping) return
         if (!logic.isActive && soniox == null && androidSpeech == null) return
         stopping = true
+        releaseWakeLock()
+        abandonAudioFocus()
         logic.onStop()
         AgentController.sessionStopHook = null
         soniox?.stop()
@@ -237,5 +244,51 @@ object TalkSession {
                 if (it.running) it else it.copy(status = message, listening = true)
             }
         }
+    }
+
+    private fun acquireWakeLock(ctx: Context) {
+        runCatching {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE)
+                as android.os.PowerManager
+            wakeLock = pm.newWakeLock(
+                android.os.PowerManager.PARTIAL_WAKE_LOCK, "stardive:talk"
+            ).apply { setReferenceCounted(false); acquire(30 * 60 * 1000L) }
+            DiagnosticsLog.log("Wake lock acquired for Talk session")
+        }.onFailure {
+            DiagnosticsLog.log("Wake lock failed: ${it.message}", isError = true)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+
+    private fun requestAudioFocus(ctx: Context) {
+        runCatching {
+            val audio = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as android.media.AudioManager
+            val attrs = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            audioFocusRequest = android.media.AudioFocusRequest.Builder(
+                android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            ).setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener { change ->
+                    DiagnosticsLog.log("Audio focus change: $change")
+                }.build()
+            audio.requestAudioFocus(audioFocusRequest!!)
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val ctx = appContext ?: return
+        runCatching {
+            val audio = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as android.media.AudioManager
+            audioFocusRequest?.let { audio.abandonAudioFocusRequest(it) }
+        }
+        audioFocusRequest = null
     }
 }

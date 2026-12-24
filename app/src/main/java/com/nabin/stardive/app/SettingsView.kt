@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,6 +57,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nabin.stardive.core.actionmodels.OpenRouterClient
+import com.nabin.stardive.core.actionmodels.ProviderClient
+import com.nabin.stardive.shared.AgentMode
+import com.nabin.stardive.shared.Providers
+import com.nabin.stardive.shared.SessionLog
+import androidx.compose.ui.platform.LocalContext
 import com.nabin.stardive.core.auth.AuthUserInfo
 import androidx.compose.foundation.shape.CircleShape
 import com.nabin.stardive.core.speech.SonioxRecognizer
@@ -200,16 +207,145 @@ fun SettingsView(
                     header = "API Keys",
                     footer = "🔒 Keys are stored in this phone's Android Keystore."
                 ) {
-                    OpenRouterKeyEditor(store = store, onOpenUrl = onOpenUrl)
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.1f),
-                        modifier = Modifier.padding(start = 62.dp)
-                    )
+                    Providers.ALL.filter { it.needsKey }.forEach { spec ->
+                        ProviderKeyEditor(
+                            providerName = spec.label,
+                            subtitle = if (spec.id == settings.provider) "Selected provider" else "Planner model",
+                            badge = spec.badge,
+                            badgeColor = Glass.accentBlue,
+                            editorFooter = "Key for ${spec.label}. Stored in the Android Keystore.",
+                            getKeyUrl = spec.getKeyUrl,
+                            hasKey = { store.hasProviderKey(spec.id) },
+                            saveKey = { store.saveProviderKey(spec.id, it) },
+                            readKey = { store.providerKey(spec.id) },
+                            clearKey = { store.clearProviderKey(spec.id) },
+                            testConnection = { key ->
+                                runCatching {
+                                    ProviderClient.testConnection(
+                                        spec,
+                                        if (spec.id == settings.provider) settings.effectiveBaseUrl()
+                                        else spec.defaultBaseUrl,
+                                        key, settings.effectiveModel())
+                                }.fold(onSuccess = { true to it },
+                                    onFailure = { false to (it.message ?: "Connection failed") })
+                            },
+                            onOpenUrl = onOpenUrl
+                        )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(start = 62.dp)
+                        )
+                    }
                     SonioxKeyEditor(store = store, onOpenUrl = onOpenUrl)
                 }
 
                 // Models
-                SettingsSection(header = "Models", footer = null) {
+                SettingsSection(
+                    header = "Models",
+                    footer = "Any model: pick a provider, set vendor:model or a custom base URL for Ollama/LM Studio/vLLM on your own computer. Demo needs no key."
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        var providerMenu by remember { mutableStateOf(false) }
+                        Box {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { providerMenu = true }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Provider", modifier = Modifier.weight(1f))
+                                Text(Providers.byId(settings.provider).label,
+                                    color = Glass.accentBlue)
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null)
+                            }
+                            DropdownMenu(expanded = providerMenu,
+                                onDismissRequest = { providerMenu = false }) {
+                                Providers.ALL.forEach { spec ->
+                                    DropdownMenuItem(
+                                        text = { Text(spec.label) },
+                                        onClick = {
+                                            onSettingsChange(settings.copy(provider = spec.id))
+                                            providerMenu = false
+                                        })
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = settings.providerModel,
+                            onValueChange = {
+                                val parsed = Providers.parseVendorModel(it)
+                                if (parsed != null) {
+                                    onSettingsChange(settings.copy(
+                                        provider = parsed.first, providerModel = parsed.second))
+                                } else {
+                                    onSettingsChange(settings.copy(providerModel = it))
+                                }
+                            },
+                            label = { Text("Model (or vendor:model)") },
+                            placeholder = { Text(Providers.byId(settings.provider).defaultModel) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = settings.customBaseUrl,
+                            onValueChange = {
+                                onSettingsChange(settings.copy(customBaseUrl = it))
+                            },
+                            label = { Text("Custom base URL (optional)") },
+                            placeholder = {
+                                Text(Providers.byId(settings.provider).defaultBaseUrl
+                                    .ifBlank { "http://192.168.1.10:11434/v1" })
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Providers.baseUrlError(settings.effectiveBaseUrl())
+                            ?.takeIf { settings.provider != "demo" }
+                            ?.let {
+                                Text(it, color = Glass.dangerRed,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        Text("Mode", fontWeight = FontWeight.Medium)
+                        AgentMode.entries.forEach { m ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable {
+                                        onSettingsChange(settings.copy(agentMode = m.id))
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(m.label, fontWeight = FontWeight.Medium)
+                                    Text(m.blurb,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                            .copy(alpha = 0.6f))
+                                }
+                                if (settings.agentMode == m.id) {
+                                    Icon(Icons.Filled.Check, contentDescription = "Selected",
+                                        tint = Glass.accentBlue)
+                                }
+                            }
+                        }
+                        ToggleRow("Fast decider model", settings.deciderEnabled) {
+                            onSettingsChange(settings.copy(deciderEnabled = it))
+                        }
+                        if (settings.deciderEnabled) {
+                            OutlinedTextField(
+                                value = settings.deciderModel,
+                                onValueChange = {
+                                    onSettingsChange(settings.copy(deciderModel = it))
+                                },
+                                label = { Text("Decider model (blank = offline heuristic)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
                     ModelPickers(
                         settings = settings,
                         running = false,
@@ -301,6 +437,7 @@ fun SettingsView(
                                 TextButton(onClick = onClearDiagnostics) {
                                     Text("Clear tap history", color = Glass.dangerRed)
                                 }
+                                SessionLogSection()
                             }
                         }
                     }
@@ -321,6 +458,109 @@ fun SettingsView(
                             tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.4f)
                         )
                     }
+                }
+
+
+                // Voice (Freefall Settings > Voice)
+                SettingsSection(
+                    header = "Voice",
+                    footer = "Soniox is cloud transcription. Android Speech with on-device preference keeps voice on this phone when the recognizer supports it."
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        ToggleRow("Speak replies", settings.ttsEnabled) {
+                            onSettingsChange(settings.copy(ttsEnabled = it))
+                        }
+                        ToggleRow("Show agent cursor", settings.showCursor) {
+                            onSettingsChange(settings.copy(showCursor = it))
+                        }
+                        val overlayContext = LocalContext.current
+                        Button(
+                            onClick = {
+                                com.nabin.stardive.widgets.OverlayService.test(overlayContext)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Test floating window (pill + cursor, 5s)") }
+                        Text(
+                            "If nothing appears: allow Display over other apps. " +
+                                "On Xiaomi/HyperOS also allow 'Display pop-up windows " +
+                                "while running in background' and 'Start in background' " +
+                                "for Stardive in system Settings → Apps → Stardive → " +
+                                "Other permissions. Diagnostics below logs the exact reason.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                        )
+                        ToggleRow("Voice stays on this phone (prefer on-device)",
+                            settings.preferOfflineVoice) {
+                            onSettingsChange(settings.copy(preferOfflineVoice = it))
+                        }
+                        Text(
+                            "Voice language: ${settings.voiceLanguage}. " +
+                                "Commands stay English; the planner is told how to read you.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                        )
+                    }
+                }
+
+                // Privacy: what leaves the phone + exclude list + app notes
+                SettingsSection(
+                    header = "What leaves your phone",
+                    footer = "No telemetry. Session logs stay on this phone until you share them. Typed text is logged by length only; password fields are never read."
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val spec = Providers.byId(settings.provider)
+                        Text(
+                            when (spec.kind.name) {
+                                "DEMO" -> "Demo: nothing leaves your phone."
+                                else -> "Your command, screen element text" +
+                                    (if (settings.includeScreenshot) " and a screenshot" else "") +
+                                    " go to ${spec.label} (${settings.effectiveBaseUrl()}) " +
+                                    "with your key. Voice audio goes to Soniox only if you " +
+                                    "use Soniox; Android Speech may be on-device."
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedTextField(
+                            value = settings.excludedApps,
+                            onValueChange = {
+                                onSettingsChange(settings.copy(excludedApps = it))
+                            },
+                            label = { Text("Excluded apps (package names, comma separated)") },
+                            placeholder = { Text("com.example.bank, com.example.mail") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = settings.appNotes,
+                            onValueChange = {
+                                onSettingsChange(settings.copy(appNotes = it))
+                            },
+                            label = { Text("Per-app notes (package = note, one per line)") },
+                            placeholder = { Text("com.example.mail = Sign emails with 'Best, Sam'") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                // Doctor
+                SettingsSection(
+                    header = "Doctor",
+                    footer = "Checks permissions and keys (names only, never values). Ping sends a tiny request and may cost a fraction of a cent."
+                ) {
+                    DoctorSection(settings, store, setup)
+                }
+
+                // Brain server / external control
+                SettingsSection(
+                    header = "External control",
+                    footer = "Localhost-only HTTP for other agents on this phone (not the MCP protocol). Off by default. Anyone with the token can send commands through the same safety gate — keep it private. Also: stardive://command?text=scroll%20down"
+                ) {
+                    BrainSection(settings, store, onSettingsChange)
                 }
 
                 // Android-only controls
@@ -741,5 +981,228 @@ private fun ProviderKeyEditor(
                 TextButton(onClick = { confirmingRemoval = false }) { Text("Cancel") }
             }
         )
+    }
+}
+
+
+@Composable
+private fun DoctorSection(
+    settings: StardiveSettings, store: SettingsStore, setup: SetupStatus
+) {
+    val scope = rememberCoroutineScope()
+    var pingResult by remember { mutableStateOf<String?>(null) }
+    var pinging by remember { mutableStateOf(false) }
+    val spec = Providers.byId(settings.provider)
+    Column(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        @androidx.compose.runtime.Composable
+        fun row(label: String, ok: Boolean, fix: String) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (ok) "✓" else "✗",
+                    color = if (ok) Color(0xFF34C759) else Glass.dangerRed,
+                    fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(8.dp))
+                Text(if (ok) label else "$label — $fix",
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        row("Microphone", setup.microphone, "allow it in setup above")
+        row("Accessibility (Stardive Agent)", setup.accessibility, "enable in system Settings")
+        row("Display over other apps (pill)", setup.overlay, "allow in system Settings")
+        row("Notifications", setup.notifications, "allow for Stop action")
+        row("Provider: ${spec.label}, model ${settings.effectiveModel()}",
+            !spec.needsKey || store.hasProviderKey(spec.id),
+            "add the ${spec.label} key above")
+        row("Soniox key (optional)", store.hasSonioxKey(),
+            "without it, Automatic uses Android Speech")
+        Text(
+            "Recommended: Automatic (OpenRouter) for speed, or Demo to try " +
+                "safely. Your chosen model always wins.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+        )
+        Button(
+            onClick = {
+                pinging = true; pingResult = null
+                scope.launch {
+                    pingResult = runCatching {
+                        ProviderClient.testConnection(
+                            spec, settings.effectiveBaseUrl(),
+                            store.providerKey(spec.id), settings.effectiveModel())
+                    }.fold(onSuccess = { it },
+                        onFailure = { it.message ?: "Ping failed" })
+                    pinging = false
+                }
+            },
+            enabled = !pinging,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(if (pinging) "Pinging…" else "Ping provider (may cost)") }
+        pingResult?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+
+        // Background survival (HyperOS) + default assistant
+        val context = LocalContext.current
+        Spacer(Modifier.height(8.dp))
+        Text("Background survival", fontWeight = FontWeight.SemiBold)
+        val pm = context.getSystemService(android.content.Context.POWER_SERVICE)
+            as android.os.PowerManager
+        val batteryOk = pm.isIgnoringBatteryOptimizations(context.packageName)
+        row("Battery: no restrictions", batteryOk,
+            "HyperOS may kill Stardive after you leave the app")
+        if (!batteryOk) {
+            Button(onClick = {
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.provider.Settings
+                                .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:" + context.packageName)))
+                }.onFailure {
+                    context.startActivity(android.content.Intent(
+                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text("Allow unrestricted battery")
+            }
+        }
+        TextButton(onClick = {
+            // Xiaomi Autostart manager (best effort deep link).
+            val intents = listOf(
+                android.content.Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + context.packageName))
+            )
+            for (intent in intents) {
+                if (runCatching { context.startActivity(intent) }.isSuccess) break
+            }
+        }) { Text("Open Autostart / app settings (HyperOS) ↗") }
+        Text(
+            "HyperOS checklist: Autostart ON · Battery saver: No restrictions · " +
+                "Display pop-up windows while running in background ON · " +
+                "lock Stardive in Recents (long-press card → lock).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+        )
+        // Last exit reason (why Android/HyperOS killed us last time)
+        val exitText = remember {
+            runCatching {
+                val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                    as android.app.ActivityManager
+                val info = am.getHistoricalProcessExitReasons(
+                    context.packageName, 0, 1).firstOrNull()
+                if (info == null) "Last exit: none recorded"
+                else "Last exit: " + com.nabin.stardive.shared.LifecycleLogic
+                    .exitReasonLabel(info.reason) +
+                    (info.description?.let { " — $it" } ?: "")
+            }.getOrDefault("Last exit: unavailable")
+        }
+        Text(exitText, style = MaterialTheme.typography.bodySmall)
+
+        Spacer(Modifier.height(8.dp))
+        Text("Default assistant", fontWeight = FontWeight.SemiBold)
+        val roleManager = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            context.getSystemService(android.app.role.RoleManager::class.java)
+        } else null
+        val isDefault = roleManager?.isRoleHeld(
+            android.app.role.RoleManager.ROLE_ASSISTANT) == true
+        val roleAvailable = roleManager?.isRoleAvailable(
+            android.app.role.RoleManager.ROLE_ASSISTANT) == true
+        Text(
+            com.nabin.stardive.shared.LifecycleLogic
+                .assistantStatusLabel(isDefault, roleAvailable),
+            style = MaterialTheme.typography.bodyMedium
+        )
+        if (!isDefault) {
+            Button(onClick = {
+                val launched = runCatching {
+                    if (roleManager != null && roleAvailable) {
+                        context.startActivity(roleManager.createRequestRoleIntent(
+                            android.app.role.RoleManager.ROLE_ASSISTANT))
+                    } else {
+                        context.startActivity(android.content.Intent(
+                            android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    }
+                }
+                if (launched.isFailure) {
+                    runCatching {
+                        context.startActivity(android.content.Intent(
+                            android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    }
+                }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text("Set as default assistant")
+            }
+        }
+        Text(
+            "Then long-press Home (or the power-button gesture on HyperOS) " +
+                "to start Talk from anywhere. You confirm in the system picker; " +
+                "some OEMs restrict assistant choice.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+        )
+    }
+}
+
+@Composable
+private fun BrainSection(
+    settings: StardiveSettings, store: SettingsStore,
+    onSettingsChange: (StardiveSettings) -> Unit
+) {
+    val context = LocalContext.current
+    var token by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        ToggleRow("Local brain server (127.0.0.1:8791)", settings.brainServerEnabled) { on ->
+            onSettingsChange(settings.copy(brainServerEnabled = on))
+            if (on) com.nabin.stardive.core.brain.BrainServer.start(context)
+            else com.nabin.stardive.core.brain.BrainServer.stop()
+        }
+        if (settings.brainServerEnabled) {
+            if (token.isBlank()) token = store.brainToken()
+            Text("POST /command  {\"command\":\"scroll down\"}\n" +
+                "GET /status · GET /log · POST /stop\n" +
+                "Authorization: Bearer $token",
+                fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            TextButton(onClick = { token = store.rotateBrainToken() }) {
+                Text("Rotate token")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionLogSection() {
+    val context = LocalContext.current
+    var showingReplay by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { showingReplay = !showingReplay }) {
+                Text(if (showingReplay) "Hide replay" else "Replay last session")
+            }
+            TextButton(onClick = {
+                val intent = android.content.Intent(android.content.Intent.ACTION_SEND)
+                    .setType("application/x-ndjson")
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, "Stardive session log")
+                    .putExtra(android.content.Intent.EXTRA_TEXT, SessionLog.exportJsonl())
+                context.startActivity(
+                    android.content.Intent.createChooser(intent, "Share session log"))
+            }) { Text("Export log (JSONL)") }
+            TextButton(onClick = { SessionLog.clear() }) {
+                Text("Clear log", color = Glass.dangerRed)
+            }
+        }
+        if (showingReplay) {
+            Text(
+                SessionLog.replay().ifBlank { "No session events yet." },
+                fontFamily = FontFamily.Monospace, fontSize = 11.sp
+            )
+        }
     }
 }

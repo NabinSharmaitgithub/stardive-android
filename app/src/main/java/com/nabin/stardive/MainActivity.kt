@@ -44,6 +44,7 @@ import com.nabin.stardive.shared.DisclosureGate
 import com.nabin.stardive.shared.DiagnosticsLog
 import com.nabin.stardive.shared.SettingsStore
 import com.nabin.stardive.widgets.OverlayService
+import com.nabin.stardive.core.brain.BrainServer
 
 class MainActivity : ComponentActivity() {
 
@@ -53,6 +54,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         store = SettingsStore(this)
         AuthController.init(this)
+        if (store.load().brainServerEnabled) BrainServer.start(this)
+        handleCommandIntent(intent)
 
         setContent {
             StardiveTheme {
@@ -207,6 +210,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleCommandIntent(intent)
+    }
+
+    /** stardive://command?text=... or ACTION_SEND text -> same gate as voice. */
+    private fun handleCommandIntent(intent: Intent?) {
+        val command = intent?.data?.getQueryParameter("text")
+            ?: intent?.getStringExtra("command")
+            ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
+        if (!command.isNullOrBlank()) {
+            window.decorView.post { AgentController.run(this, command) }
+        }
+    }
+
     private fun currentSetup(): SetupStatus = SetupStatus(
         microphone = ContextCompat.checkSelfPermission(
             this, Manifest.permission.RECORD_AUDIO
@@ -214,6 +232,6 @@ class MainActivity : ComponentActivity() {
         accessibility = StardiveAccessibilityService.isEnabled(),
         overlay = OverlayService.canDrawOverlays(this),
         notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
-        apiKey = store.hasApiKey()
+        apiKey = com.nabin.stardive.shared.Providers.byId(store.load().provider).let { !it.needsKey || store.hasProviderKey(it.id) }
     )
 }

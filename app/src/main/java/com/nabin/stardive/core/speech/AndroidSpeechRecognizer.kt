@@ -23,6 +23,7 @@ import com.nabin.stardive.shared.DiagnosticsLog
 class AndroidSpeechRecognizer(
     private val context: Context,
     private val languageTag: String,
+    private val preferOffline: Boolean = false,
     private val listener: SpeechListener
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -70,6 +71,11 @@ class AndroidSpeechRecognizer(
             )
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            // "Voice stays on your phone" (Freefall local-STT equivalent):
+            // ask Android for on-device recognition when available.
+            if (preferOffline) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             putExtra(

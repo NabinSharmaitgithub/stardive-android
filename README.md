@@ -6,7 +6,7 @@
 
 **Tell your Android phone what to do, and watch it happen.**
 
-![Stardive for Android UI](ui-mockup-v1.2.png)
+![Stardive for Android UI](ui-mockup-v1.3.png)
 
 *UI proof board — labeled mockups from the actual layout/colors, not
 device screenshots. The UI is kept exactly like the original Stardive.*
@@ -18,8 +18,9 @@ Get the APK from
 (`stardive-android-vX.Y.Z.apk`), and verify it against the release's
 `SHA256SUMS.txt`. Then follow [Install](#install-on-your-phone-redmi--any-android-8)
 below. **Login is required before Talk** (see below). You will also
-need your own OpenRouter API key (actions), and optionally a Soniox
-key (live voice transcription).
+need a model provider key (OpenRouter by default; OpenAI, Anthropic,
+Gemini, Ollama/LM Studio/vLLM/custom, or the offline Demo), and
+optionally a Soniox key (live voice transcription).
 
 Unofficial Android port of [Stardive](https://github.com/DanielOu1208/stardive)
 by Daniel Ou (Apache-2.0) — the same UI, permission flow, frontend
@@ -64,6 +65,71 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
    Settings → Safety (behind the same warning as the original).
    Draft-style requests ("open X and draft a post") never auto-tap
    Send/Post — that guard is enforced in code, not just the prompt.
+
+
+## What's new in v1.3.0 — Freefall parity
+
+Stardive now ports the feasible feature set of
+[Freefall](https://github.com/walidboulanouar/freefall) (MIT), the
+macOS/Windows/Linux member of this family. Full mapping:
+[docs/freefall-parity.md](docs/freefall-parity.md).
+
+- **Any model:** OpenAI, Anthropic, Gemini, OpenRouter, Ollama,
+  LM Studio, vLLM or any OpenAI-compatible server (`vendor:model`
+  or custom base URL), per-provider Keystore keys, Test Connection.
+  **Demo mode** needs no key and no network.
+- **Modes:** Drive, Background, Dry-run (plan + highlight, click
+  nothing), Guide (explain + point, never act).
+- **Visible agent cursor:** an orange companion cursor flies to each
+  target, shows click ripple, scroll/swipe trail, typing indicator
+  and long-press ring, with a highlight box on the target element.
+  The floating pill matches Freefall's state pill (● Listening /
+  Thinking / Working / Paused / Done, square Stop). Toggle in
+  Settings → Voice → Show agent cursor; verify anytime with
+  **Test floating window**.
+- **Instant commands:** scroll ×4, next/previous, zoom, click,
+  type …, open …, volume, flashlight, again — no model call.
+- **Safety gate + decider:** risk classification (credentials and
+  payments always confirm), optional fast decider model with offline
+  heuristic default, password fields never read, typed text logged
+  by length only.
+- **Session log:** timed observation/inference/dispatch/result log
+  with replay + JSONL export/share in Diagnostics.
+- **Doctor:** permissions, keys, provider ping, battery/autostart
+  survival checks, last exit reason, default-assistant status.
+- **Privacy:** "What leaves your phone" per provider, excluded-apps
+  list, per-app notes, prefer-on-device voice toggle.
+- **External control:** optional localhost-only brain server
+  (off by default, bearer token) + `stardive://command?text=…`
+  intent, through the same safety gate. Not the MCP protocol.
+- **Default assistant:** set Stardive as your digital assistant
+  (Settings → Doctor → Set as default assistant), then long-press
+  Home / power gesture starts Talk from anywhere.
+- **Background survival:** foreground service + wake lock + audio
+  focus + restart after swipe-from-Recents while a session is active.
+
+## Alternatives / related projects
+
+- [Stardive](https://github.com/DanielOu1208/stardive) — original, iPhone.
+- [Freefall](https://github.com/walidboulanouar/freefall) — macOS,
+  Windows/Linux preview.
+- **Stardive for Android** (this repo) — Android.
+
+## Troubleshooting (Xiaomi / HyperOS)
+
+If the floating pill/cursor does not appear, or Stardive stops after
+you leave the app:
+
+1. Settings → Apps → Stardive → Other permissions: allow **Display
+   over other apps**, **Display pop-up windows while running in
+   background**, and **Start in background**.
+2. **Autostart ON** (Security app → Autostart, or Doctor → Open
+   Autostart), **Battery saver: No restrictions** (Doctor → Allow
+   unrestricted battery).
+3. Lock Stardive in Recents (long-press its card → lock icon).
+4. Use Settings → Voice → **Test floating window** to verify pill +
+   cursor for 5 seconds; Diagnostics logs the exact failure reason,
+   and Doctor shows the last exit reason if HyperOS killed the app.
 
 ## Login (required)
 

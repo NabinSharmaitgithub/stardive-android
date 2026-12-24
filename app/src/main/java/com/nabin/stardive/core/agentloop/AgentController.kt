@@ -8,7 +8,21 @@ import com.nabin.stardive.shared.AgentState
 import com.nabin.stardive.shared.DiagnosticsLog
 import com.nabin.stardive.core.actionmodels.LocalCommands
 import com.nabin.stardive.core.auth.AuthController
-import com.nabin.stardive.core.actionmodels.OpenRouterClient
+import com.nabin.stardive.core.actionmodels.ProviderClient
+import com.nabin.stardive.shared.AgentMode
+import com.nabin.stardive.shared.AppNotes
+import com.nabin.stardive.shared.DeciderHeuristic
+import com.nabin.stardive.shared.DemoScript
+import com.nabin.stardive.shared.ExcludeList
+import com.nabin.stardive.shared.HighlightRect
+import com.nabin.stardive.shared.Providers
+import com.nabin.stardive.shared.Risk
+import com.nabin.stardive.shared.SafetyGate
+import com.nabin.stardive.shared.ScreenChange
+import com.nabin.stardive.shared.SessionLog
+import com.nabin.stardive.shared.CursorLogic
+import com.nabin.stardive.shared.CursorPhase
+import com.nabin.stardive.shared.CursorState
 import com.nabin.stardive.core.actionmodels.PromptBuilder
 import com.nabin.stardive.core.actionmodels.RiskyDetector
 import com.nabin.stardive.core.actionmodels.ScreenElement
@@ -64,13 +78,17 @@ object AgentController {
      */
     @Volatile var sessionStopHook: (() -> Unit)? = null
 
+    /** Last instant action, for "again" / "a little more". */
+    @Volatile private var lastInstant: AgentAction? = null
+
     fun stop(context: Context, reason: String = "Stopped") {
         sessionStopHook?.invoke()
         job?.cancel()
         job = null
         TtsSpeaker.stop()
         AgentState.update {
-            it.copy(running = false, countdown = 0, doing = reason, status = reason)
+            it.copy(running = false, countdown = 0, doing = reason, status = reason,
+                cursor = CursorState(), highlight = null)
         }
         DiagnosticsLog.log(reason)
         hideOverlaySoon(context)
@@ -115,7 +133,11 @@ object AgentController {
             job?.cancel()
             val localJob = scope.launch {
                 OverlayService.start(context)
-                execute(context, local, emptyList(), trimmed)
+                val action = if (local is AgentAction.RepeatLast) {
+                    lastInstant ?: AgentAction.Scroll("down")
+                } else local
+                if (local !is AgentAction.RepeatLast) lastInstant = local
+                execute(context, action, emptyList(), trimmed)
                 AgentState.update {
                     it.copy(running = false, doing = local.describe(), status = "Done: ${local.describe()}")
                 }
@@ -137,8 +159,12 @@ object AgentController {
     private suspend fun runAgentLoop(context: Context, goal: String) {
         val store = SettingsStore(context)
         val settings = store.load()
-        val apiKey = store.apiKey()
+        val spec = Providers.byId(settings.provider)
+        val isDemo = spec.kind == com.nabin.stardive.shared.ProviderSpec.Kind.DEMO
+        val apiKey = store.providerKey(settings.provider)
         val service = StardiveAccessibilityService.instance
+        val mode = AgentMode.fromId(settings.agentMode)
+        SessionLog.record("info", "Command: $goal [${spec.label}, ${mode.label}]")
 
         fun failEarly(message: String) {
             AgentState.update {
@@ -148,17 +174,35 @@ object AgentController {
             if (settings.ttsEnabled) TtsSpeaker.speak(context, message, settings.voiceLanguage)
         }
 
-        if (service == null) {
+        if (service == null && !isDemo) {
             failEarly("Accessibility service is off — enable “Stardive Agent” in Settings first.")
             return
         }
-        if (apiKey.isNullOrBlank()) {
-            failEarly("No OpenRouter key yet — add one in Settings → API key.")
+        if (spec.needsKey && apiKey.isNullOrBlank()) {
+            failEarly("No ${spec.label} key yet — add one in Settings → API Keys, or pick Demo.")
             return
         }
-        val models = settings.modelChain()
-        if (models.isEmpty()) {
-            failEarly("No model selected — pick Automatic or enter a custom model ID.")
+        com.nabin.stardive.shared.Providers.baseUrlError(settings.effectiveBaseUrl())
+            ?.takeIf { spec.kind != com.nabin.stardive.shared.ProviderSpec.Kind.DEMO }
+            ?.let { failEarly(it); return }
+        // OpenRouter keeps its Automatic/preset chain; other providers
+        // use the single configured model.
+        val models = if (settings.provider == "openrouter") settings.modelChain()
+            else listOf(settings.effectiveModel())
+        if (models.isEmpty() || models.all { it.isBlank() }) {
+            failEarly("No model selected — set a model in Settings → Models.")
+            return
+        }
+        if (isDemo) {
+            OverlayService.start(context)
+            AgentState.update { it.copy(running = true, doing = "Demo…", modeLabel = mode.label) }
+            for (line in DemoScript.linesFor(goal)) {
+                val action = ActionParser.parseLine(line) ?: continue
+                val result = execute(context, action, service?.collectElements() ?: emptyList(), goal)
+                if (result == Outcome.DONE || result == Outcome.FAILED) break
+            }
+            AgentState.update { it.copy(running = false, doing = "Demo finished", status = "Done: Demo finished") }
+            hideOverlaySoon(context)
             return
         }
 
@@ -179,7 +223,16 @@ object AgentController {
                 step++
                 // Let the UI settle after the previous round's actions.
                 if (step > 1) delay(700)
+                if (ExcludeList.isExcluded(service!!.foregroundPackage, settings.excludedApps)) {
+                    outcome = Outcome.FAILED
+                    finalMessage = "“${service.foregroundPackage}” is on your excluded-apps list — Stardive won't read or act there."
+                    break
+                }
+                val observeStart = System.currentTimeMillis()
                 val elements = service.collectElements()
+                SessionLog.record("observation",
+                    "Step $step: ${elements.size} elements in ${service.foregroundPackage ?: "?"}",
+                    System.currentTimeMillis() - observeStart)
                 val signature = (service.foregroundPackage ?: "") + "|" +
                     elements.joinToString(";") { it.signature() }
                 if (signature == lastSignature) {
@@ -194,13 +247,24 @@ object AgentController {
                     lastSignature = signature
                 }
 
+                // Change-gated: if nothing changed since last round, wait
+                // briefly for a content-change event before spending a
+                // model round on the same screen.
+                if (step > 1 && !ScreenChange.changed(lastSignature?.hashCode(), signature)) {
+                    val before = service.contentChangeCount
+                    var waited = 0
+                    while (waited < 1500 && service.contentChangeCount == before) {
+                        delay(150); waited += 150
+                    }
+                }
                 val screenshot = if (settings.includeScreenshot) {
                     service.screenshotBase64()
                 } else null
 
                 val (screenW, screenH) = service.displaySize()
+                val note = AppNotes.noteFor(service.foregroundPackage, settings.appNotes)
                 val userPrompt = PromptBuilder.userPrompt(
-                    goal = goal,
+                    goal = if (note != null) "$goal\n(Note for this app: $note)" else goal,
                     packageName = service.foregroundPackage,
                     elements = elements,
                     history = history,
@@ -215,7 +279,10 @@ object AgentController {
                 for ((modelIndex, model) in models.withIndex()) {
                     try {
                         AgentState.update { it.copy(doing = "Thinking… ($model)") }
-                        OpenRouterClient.streamActions(
+                        val inferStart = System.currentTimeMillis()
+                        ProviderClient.streamActions(
+                            spec = spec,
+                            baseUrl = settings.effectiveBaseUrl(),
                             apiKey = apiKey,
                             model = model,
                             systemPrompt = PromptBuilder.systemPrompt(),
@@ -248,6 +315,8 @@ object AgentController {
                             // Keep streaming only while still continuing.
                             roundOutcome == Outcome.CONTINUE
                         }
+                        SessionLog.record("inference", "Model $model round $step",
+                            System.currentTimeMillis() - inferStart)
                         lastError = null
                         break // model answered; don't try fallbacks
                     } catch (e: CancellationException) {
@@ -334,12 +403,65 @@ object AgentController {
             return Outcome.DONE
         }
 
-        // The model's `confirm "<what>"` and risky taps both get the
-        // cancellable countdown, like the original's RiskGate.
-        val risky = action is AgentAction.Confirm ||
-            ((action is AgentAction.TapElement || action is AgentAction.LongPressElement) &&
-                RiskyDetector.isRiskyLabel(label))
-        if (risky && !settings.skipCountdown && settings.countdownSeconds > 0) {
+        val mode = AgentMode.fromId(settings.agentMode)
+        // Companion highlight: show the target before acting / pointing.
+        val targetEl = when (action) {
+            is AgentAction.TapElement -> elements.firstOrNull { it.index == action.index }
+            is AgentAction.LongPressElement -> elements.firstOrNull { it.index == action.index }
+            else -> null
+        }
+        if (targetEl != null) {
+            AgentState.update { it.copy(highlight = HighlightRect(
+                targetEl.left, targetEl.top, targetEl.right, targetEl.bottom,
+                targetEl.label)) }
+        }
+        // Visible agent cursor: animate to target before acting so the
+        // user sees every click/scroll/type the app does.
+        if (settings.showCursor) {
+            animateCursor(context, action, elements, description, mode.acts)
+        }
+        // Dry-run / Guide: plan and point, never act (Freefall modes).
+        if (!mode.acts && action !is AgentAction.Speak &&
+            action !is AgentAction.Done && action !is AgentAction.Fail &&
+            action !is AgentAction.Wait && action !is AgentAction.Confirm) {
+            val verb = if (mode == AgentMode.GUIDE) "Guide: would" else "Dry-run: would"
+            val msg = "$verb ${description.replaceFirstChar { it.lowercase() }}"
+            AgentState.update { it.copy(doing = msg, status = msg, modeLabel = mode.label) }
+            DiagnosticsLog.log(msg)
+            SessionLog.record("dispatch", msg, 0)
+            if (mode == AgentMode.GUIDE && settings.ttsEnabled) {
+                TtsSpeaker.speak(context, msg, settings.voiceLanguage)
+            }
+            delay(900)
+            return Outcome.CONTINUE
+        }
+        // Safety gate: risk classification; credentials/payments always
+        // confirm even when countdowns are skipped.
+        var risk = when {
+            action is AgentAction.Confirm -> SafetyGate.classify(
+                (action as AgentAction.Confirm).what).let {
+                if (it == Risk.SAFE) Risk.RISKY else it }
+            action is AgentAction.TapElement || action is AgentAction.LongPressElement ->
+                SafetyGate.classify(label)
+            else -> Risk.SAFE
+        }
+        // Optional decider: heuristic by default; model decider when enabled.
+        if (settings.deciderEnabled && risk == Risk.SAFE &&
+            (action is AgentAction.TapElement || action is AgentAction.LongPressElement)) {
+            val spec = Providers.byId(settings.provider)
+            val verdict = runCatching {
+                if (settings.deciderModel.isNotBlank() &&
+                    spec.kind != com.nabin.stardive.shared.ProviderSpec.Kind.DEMO) {
+                    ProviderClient.decide(spec, settings.effectiveBaseUrl(),
+                        SettingsStore(context).providerKey(settings.provider),
+                        settings.deciderModel,
+                        "Is tapping \"$label\" risky (send/delete/pay/credentials)?")
+                } else if (DeciderHeuristic.isRisky(label)) "yes" else "no"
+            }.getOrDefault("no")
+            if (verdict.startsWith("yes")) risk = Risk.RISKY
+            SessionLog.record("info", "Decider on \"$label\": $verdict")
+        }
+        if (SafetyGate.needsCountdown(risk, settings.skipCountdown, settings.countdownSeconds)) {
             AgentState.countdownCancelled = false
             for (remaining in settings.countdownSeconds downTo 1) {
                 AgentState.update {
@@ -355,8 +477,9 @@ object AgentController {
             AgentState.update { it.copy(countdown = 0) }
         }
 
-        AgentState.update { it.copy(doing = description) }
+        AgentState.update { it.copy(doing = description, modeLabel = mode.label) }
         DiagnosticsLog.log(description)
+        val dispatchStart = System.currentTimeMillis()
 
         if (service == null && action !is AgentAction.Speak &&
             action !is AgentAction.Done && action !is AgentAction.Fail &&
@@ -374,7 +497,11 @@ object AgentController {
                     false
                 } else service!!.tap(el.centerX, el.centerY)
             }
-            is AgentAction.TapPoint -> service!!.tap(action.x, action.y)
+            is AgentAction.TapPoint -> {
+                val (w, h) = service!!.displaySize()
+                service.tap(if (action.x < 0) w / 2 else action.x,
+                    if (action.y < 0) h / 2 else action.y)
+            }
             is AgentAction.LongPressElement -> {
                 val el = elements.firstOrNull { it.index == action.index }
                 if (el == null) false else service!!.longPress(el.centerX, el.centerY)
@@ -392,6 +519,12 @@ object AgentController {
             AgentAction.Back -> service!!.goBack()
             AgentAction.Recents -> service!!.goRecents()
             AgentAction.Enter -> service!!.pressEnter()
+            is AgentAction.Zoom -> service!!.zoom(action.zoomIn)
+            is AgentAction.Volume -> volume(context, action.direction)
+            is AgentAction.Flashlight -> flashlight(context, action.on)
+            AgentAction.Next -> service!!.swipeDirection("left")
+            AgentAction.Previous -> service!!.swipeDirection("right")
+            AgentAction.RepeatLast -> true // resolved before execute for instant commands
             is AgentAction.Wait -> { delay(action.millis); true }
             is AgentAction.Confirm -> true // countdown above already ran
             is AgentAction.Speak -> {
@@ -404,9 +537,12 @@ object AgentController {
             is AgentAction.Fail -> return Outcome.FAILED
         }
 
+        SessionLog.record(if (ok) "result" else "error", description,
+            System.currentTimeMillis() - dispatchStart)
         if (!ok) {
             DiagnosticsLog.log("Action failed: $description", isError = true)
         }
+        AgentState.update { it.copy(highlight = null) }
         // Settle time so the next action/round sees the new screen.
         delay(
             when (action) {
@@ -416,6 +552,100 @@ object AgentController {
             }
         )
         return Outcome.CONTINUE
+    }
+
+    private suspend fun animateCursor(
+        context: Context, action: AgentAction,
+        elements: List<ScreenElement>, description: String, acts: Boolean
+    ) {
+        val service = StardiveAccessibilityService.instance
+        val (w, h) = service?.displaySize() ?: (1080 to 2400)
+        val target: Pair<Int, Int>? = when (action) {
+            is AgentAction.TapElement ->
+                elements.firstOrNull { it.index == action.index }
+                    ?.let { it.centerX to it.centerY }
+            is AgentAction.LongPressElement ->
+                elements.firstOrNull { it.index == action.index }
+                    ?.let { it.centerX to it.centerY }
+            is AgentAction.TapPoint ->
+                (if (action.x < 0) w / 2 else action.x) to
+                    (if (action.y < 0) h / 2 else action.y)
+            is AgentAction.LongPressPoint -> action.x to action.y
+            is AgentAction.SwipePoints -> action.x2 to action.y2
+            is AgentAction.Swipe, is AgentAction.Scroll, AgentAction.Next,
+            AgentAction.Previous -> w / 2 to h / 2
+            is AgentAction.TypeText -> w / 2 to (h * 0.7).toInt()
+            else -> null
+        } ?: return
+        val (targetX, targetY) = target!!
+        val phase = CursorLogic.phaseFor(description, acts)
+        val start = AgentState.state.value.cursor
+        val fromX = if (start.visible) start.x else w / 2
+        val fromY = if (start.visible) start.y else h / 3
+        // Move (smoothstep) ~300ms.
+        val steps = 10
+        for (i in 1..steps) {
+            val t = i.toFloat() / steps
+            AgentState.update { it.copy(cursor = CursorState(
+                CursorLogic.interpolate(fromX, targetX, t),
+                CursorLogic.interpolate(fromY, targetY, t),
+                CursorPhase.MOVING, description)) }
+            delay(30)
+        }
+        // Action phase: ripple / trail / typing / long-press ring.
+        val trail = when (action) {
+            is AgentAction.SwipePoints ->
+                CursorLogic.trailPoints(action.x1, action.y1, action.x2, action.y2)
+            is AgentAction.Swipe -> when (action.direction) {
+                "up" -> CursorLogic.trailPoints(w / 2, (h * .75).toInt(), w / 2, (h * .3).toInt())
+                "down" -> CursorLogic.trailPoints(w / 2, (h * .3).toInt(), w / 2, (h * .75).toInt())
+                "left" -> CursorLogic.trailPoints((w * .85).toInt(), h / 2, (w * .15).toInt(), h / 2)
+                else -> CursorLogic.trailPoints((w * .15).toInt(), h / 2, (w * .85).toInt(), h / 2)
+            }
+            is AgentAction.Scroll -> when (action.direction) {
+                "down" -> CursorLogic.trailPoints(w / 2, (h * .75).toInt(), w / 2, (h * .3).toInt())
+                "up" -> CursorLogic.trailPoints(w / 2, (h * .3).toInt(), w / 2, (h * .75).toInt())
+                "left" -> CursorLogic.trailPoints((w * .85).toInt(), h / 2, (w * .15).toInt(), h / 2)
+                else -> CursorLogic.trailPoints((w * .15).toInt(), h / 2, (w * .85).toInt(), h / 2)
+            }
+            else -> emptyList()
+        }
+        if (phase == CursorPhase.LONG_PRESS && acts) {
+            for (i in 1..10) {
+                AgentState.update { it.copy(cursor = CursorState(
+                    targetX, targetY, phase, description,
+                    progress = i / 10f)) }
+                delay(60)
+            }
+        } else {
+            AgentState.update { it.copy(cursor = CursorState(
+                targetX, targetY, phase, description, trail)) }
+            delay(if (phase == CursorPhase.TYPING) 500 else 350)
+        }
+    }
+
+    private fun volume(context: Context, direction: String): Boolean {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE)
+            as android.media.AudioManager
+        val dir = when (direction) {
+            "up" -> android.media.AudioManager.ADJUST_RAISE
+            "down" -> android.media.AudioManager.ADJUST_LOWER
+            else -> android.media.AudioManager.ADJUST_MUTE
+        }
+        audio.adjustStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC, dir,
+            android.media.AudioManager.FLAG_SHOW_UI)
+        return true
+    }
+
+    private fun flashlight(context: Context, on: Boolean): Boolean {
+        val camera = context.getSystemService(Context.CAMERA_SERVICE)
+            as android.hardware.camera2.CameraManager
+        val id = camera.cameraIdList.firstOrNull { camId ->
+            camera.getCameraCharacteristics(camId)
+                .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: return false
+        return runCatching { camera.setTorchMode(id, on); true }.getOrDefault(false)
     }
 
     private fun hideOverlaySoon(context: Context) {

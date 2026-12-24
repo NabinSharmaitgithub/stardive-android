@@ -24,8 +24,15 @@ data class AgentUiState(
     /** Mic level 0..1 for the level bar, like the original. */
     val level: Float = 0f,
     /** Commands heard this session, shown as bubbles like the original. */
-    val utterances: List<String> = emptyList()
+    val utterances: List<String> = emptyList(),
+    /** Companion highlight target (screen px), Freefall-style. */
+    val highlight: HighlightRect? = null,
+    val modeLabel: String = "",
+    val cursor: CursorState = CursorState(),
+    val overlayVisible: Boolean = false
 )
+
+data class HighlightRect(val left: Int, val top: Int, val right: Int, val bottom: Int, val label: String)
 
 /** Single source of truth shared by the app UI and the floating pill. */
 object AgentState {
@@ -68,4 +75,22 @@ object DiagnosticsLog {
         _lastError.value = ""
         AgentState.update { it.copy(lastError = "") }
     }
+}
+
+/** Timed session log (Freefall six-clocks subset) with export/replay. */
+object SessionLog {
+    private val _events = MutableStateFlow<List<SessionEvent>>(emptyList())
+    val events: StateFlow<List<SessionEvent>> = _events.asStateFlow()
+
+    fun record(phase: String, message: String, latencyMs: Long? = null) {
+        val e = SessionEvent(
+            System.currentTimeMillis(), phase,
+            SessionLogFormat.redactTyped(message), latencyMs
+        )
+        _events.update { (it + e).takeLast(500) }
+    }
+
+    fun clear() { _events.value = emptyList() }
+    fun exportJsonl(): String = SessionLogFormat.exportJsonl(_events.value)
+    fun replay(): String = SessionLogFormat.replayTable(_events.value)
 }

@@ -63,7 +63,10 @@ class ActionLineTest {
         // Longer instructions containing a command go to the model.
         assertNull(LocalCommands.match("stop the timer"))
         assertNull(LocalCommands.match("scroll down and tap Save"))
-        assertNull(LocalCommands.match("open Calculator"))
+        // v1.3.0 Freefall grammar: bare "open <app>" is instant,
+        // longer instructions still go to the model.
+        assertEquals(AgentAction.OpenApp("calculator"), LocalCommands.match("open Calculator"))
+        assertNull(LocalCommands.match("open Calculator and calculate five times five"))
     }
 
     @Test

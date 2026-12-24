@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nabin.stardive.shared.AgentUiState
 import com.nabin.stardive.shared.StardiveSettings
+import com.nabin.stardive.shared.AgentMode
 
 /** Live permission/setup status, checked on every resume. */
 data class SetupStatus(
@@ -164,6 +165,38 @@ fun ContentView(
             ) {
                 if (!setup.complete) {
                     SetupChecklist(setup, setupActions)
+                }
+
+                if (!settings.onboardingSeen) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Glass.card(dark))
+                            .border(1.dp, Glass.cardBorder(dark), RoundedCornerShape(16.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("See it work first", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Text(
+                            "Demo mode needs no key and no network. It plans a scroll " +
+                                "and clicks nothing in Dry-run. Then grant permissions, " +
+                                "pick a model and add its key in Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                onSettingsChange(settings.copy(
+                                    provider = "demo",
+                                    agentMode = AgentMode.DRY_RUN.id,
+                                    onboardingSeen = true))
+                                onRunText("scroll down")
+                            }, shape = RoundedCornerShape(12.dp)) { Text("Run demo") }
+                            TextButton(onClick = {
+                                onSettingsChange(settings.copy(onboardingSeen = true))
+                            }) { Text("Skip") }
+                        }
+                    }
                 }
 
                 ModelPickers(
@@ -341,7 +374,7 @@ fun SetupChecklist(setup: SetupStatus, actions: SetupActions) {
         )
         SetupRow(
             3, "Display over other apps",
-            "The floating pill (Dynamic Island equivalent) with Stop and Cancel.",
+            "Floating pill + agent cursor. Xiaomi/HyperOS: also allow pop-up windows while running in background (Settings → Apps → Stardive → Other permissions).",
             setup.overlay, "Allow", actions.overlay
         )
         SetupRow(
@@ -413,7 +446,9 @@ fun ModelPickers(
     var showingActions by remember { mutableStateOf(false) }
     var voiceMenuOpen by remember { mutableStateOf(false) }
 
-    val actionTitle = when (settings.modelMode) {
+    val actionTitle = if (settings.provider != "openrouter") {
+        "${com.nabin.stardive.shared.Providers.byId(settings.provider).label}: ${settings.effectiveModel()}"
+    } else when (settings.modelMode) {
         StardiveSettings.MODE_AUTOMATIC -> "Automatic"
         StardiveSettings.MODE_CUSTOM ->
             settings.customModel.ifBlank { "Custom" }
@@ -500,6 +535,31 @@ fun ModelPickers(
                 }
             }
         }
+        // Mode picker (Freefall Dry-run/Background/Drive/Guide)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 4.dp)) {
+            AgentMode.entries.forEach { m ->
+                val selected = settings.agentMode == m.id
+                Text(
+                    m.label,
+                    color = if (selected) Color.White else Glass.accentBlue,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.clip(RoundedCornerShape(50))
+                        .background(if (selected) Glass.accentBlue else Glass.card(dark))
+                        .border(1.dp, Glass.cardBorder(dark), RoundedCornerShape(50))
+                        .clickable(enabled = !running) {
+                            onSettingsChange(settings.copy(agentMode = m.id))
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+        Text(
+            AgentMode.fromId(settings.agentMode).blurb,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
         Text(
             text = when {
                 running -> "Stop the session to change models."

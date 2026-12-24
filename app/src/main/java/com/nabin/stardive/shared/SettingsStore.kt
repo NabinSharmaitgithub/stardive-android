@@ -24,8 +24,26 @@ data class StardiveSettings(
     val countdownSeconds: Int = 3,
     val skipCountdown: Boolean = false,
     val ttsEnabled: Boolean = true,
-    val includeScreenshot: Boolean = true
+    val includeScreenshot: Boolean = true,
+    // Freefall parity (v1.3.0)
+    val provider: String = "openrouter",
+    val providerModel: String = "",
+    val customBaseUrl: String = "",
+    val agentMode: String = AgentMode.DRIVE.id,
+    val preferOfflineVoice: Boolean = false,
+    val deciderEnabled: Boolean = false,
+    val deciderModel: String = "",
+    val excludedApps: String = "",
+    val appNotes: String = "",
+    val brainServerEnabled: Boolean = false,
+    val onboardingSeen: Boolean = false,
+    val showCursor: Boolean = true
 ) {
+    fun effectiveModel(): String =
+        providerModel.trim().ifBlank { Providers.byId(provider).defaultModel }
+    fun effectiveBaseUrl(): String =
+        if (provider == "custom") customBaseUrl.trim().trimEnd('/')
+        else customBaseUrl.trim().ifBlank { Providers.byId(provider).defaultBaseUrl }.trimEnd('/')
     /** Ordered model IDs to try. Automatic mirrors the original iOS app. */
     fun modelChain(): List<String> = when (modelMode) {
         MODE_AUTOMATIC -> AUTOMATIC_MODELS
@@ -58,7 +76,7 @@ data class StardiveSettings(
             "anthropic/claude-opus-5.5" -> "Claude Opus 5.5"
             else -> id
         }
-        val VOICE_LANGUAGES = listOf("en-US", "en-IN", "ne-NP", "hi-IN")
+        val VOICE_LANGUAGES = listOf("en-US", "en-IN", "ne-NP", "hi-IN", "es-ES", "fr-FR", "de-DE", "pt-BR", "ar-SA", "zh-CN", "ja-JP", "ko-KR", "ru-RU")
     }
 }
 
@@ -93,7 +111,19 @@ class SettingsStore(context: Context) {
         countdownSeconds = prefs.getInt("countdown_seconds", 3),
         skipCountdown = prefs.getBoolean("skip_countdown", false),
         ttsEnabled = prefs.getBoolean("tts_enabled", true),
-        includeScreenshot = prefs.getBoolean("include_screenshot", true)
+        includeScreenshot = prefs.getBoolean("include_screenshot", true),
+        provider = prefs.getString("provider", "openrouter")!!,
+        providerModel = prefs.getString("provider_model", "")!!,
+        customBaseUrl = prefs.getString("custom_base_url", "")!!,
+        agentMode = prefs.getString("agent_mode", AgentMode.DRIVE.id)!!,
+        preferOfflineVoice = prefs.getBoolean("prefer_offline_voice", false),
+        deciderEnabled = prefs.getBoolean("decider_enabled", false),
+        deciderModel = prefs.getString("decider_model", "")!!,
+        excludedApps = prefs.getString("excluded_apps", "")!!,
+        appNotes = prefs.getString("app_notes", "")!!,
+        brainServerEnabled = prefs.getBoolean("brain_server_enabled", false),
+        onboardingSeen = prefs.getBoolean("onboarding_seen", false),
+        showCursor = prefs.getBoolean("show_cursor", true)
     )
 
     fun save(settings: StardiveSettings) {
@@ -107,6 +137,18 @@ class SettingsStore(context: Context) {
             .putBoolean("skip_countdown", settings.skipCountdown)
             .putBoolean("tts_enabled", settings.ttsEnabled)
             .putBoolean("include_screenshot", settings.includeScreenshot)
+            .putString("provider", settings.provider)
+            .putString("provider_model", settings.providerModel)
+            .putString("custom_base_url", settings.customBaseUrl)
+            .putString("agent_mode", settings.agentMode)
+            .putBoolean("prefer_offline_voice", settings.preferOfflineVoice)
+            .putBoolean("decider_enabled", settings.deciderEnabled)
+            .putString("decider_model", settings.deciderModel)
+            .putString("excluded_apps", settings.excludedApps)
+            .putString("app_notes", settings.appNotes)
+            .putBoolean("brain_server_enabled", settings.brainServerEnabled)
+            .putBoolean("onboarding_seen", settings.onboardingSeen)
+            .putBoolean("show_cursor", settings.showCursor)
             .apply()
     }
 
@@ -117,6 +159,33 @@ class SettingsStore(context: Context) {
     fun saveApiKey(plain: String) = saveSecret(OPENROUTER_SECRET, plain)
     fun apiKey(): String? = secret(OPENROUTER_SECRET)
     fun clearApiKey() = saveApiKey("")
+
+    // Per-provider keys (Freefall any-model). OpenRouter reuses its
+    // original slot so existing installs keep their key.
+    fun hasProviderKey(provider: String): Boolean =
+        if (provider == "openrouter") hasApiKey() else hasSecret(slotFor(provider))
+    fun saveProviderKey(provider: String, plain: String) =
+        if (provider == "openrouter") saveApiKey(plain) else saveSecret(slotFor(provider), plain)
+    fun providerKey(provider: String): String? =
+        if (provider == "openrouter") apiKey() else secret(slotFor(provider))
+    fun clearProviderKey(provider: String) = saveProviderKey(provider, "")
+
+    fun brainToken(): String {
+        secret(BRAIN_SECRET)?.takeIf { it.isNotBlank() }?.let { return it }
+        val token = java.util.UUID.randomUUID().toString().replace("-", "")
+        saveSecret(BRAIN_SECRET, token)
+        return token
+    }
+    fun rotateBrainToken(): String {
+        val token = java.util.UUID.randomUUID().toString().replace("-", "")
+        saveSecret(BRAIN_SECRET, token)
+        return token
+    }
+
+    private fun slotFor(provider: String) = SecretSlot(
+        "provider_${provider.replace(Regex("[^a-z0-9]"), "_")}",
+        "stardive_provider_${provider.replace(Regex("[^a-z0-9]"), "_")}_key"
+    )
 
     fun hasSonioxKey(): Boolean = hasSecret(SONIOX_SECRET)
     fun saveSonioxKey(plain: String) = saveSecret(SONIOX_SECRET, plain)
@@ -189,5 +258,6 @@ class SettingsStore(context: Context) {
         // ("api_key_enc"/"api_key_iv") and same Keystore alias as 1.0.0.
         val OPENROUTER_SECRET = SecretSlot("api_key", "stardive_openrouter_key")
         val SONIOX_SECRET = SecretSlot("soniox_key", "stardive_soniox_key")
+        val BRAIN_SECRET = SecretSlot("brain", "stardive_brain_key")
     }
 }
