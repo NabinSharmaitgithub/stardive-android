@@ -92,7 +92,7 @@ dependencies {
     // Firebase Auth (required login). app/google-services.json is the
     // public Android app config for project stardive-android-nabin —
     // it is not a secret and is committed so CI/public builds work.
-    implementation(platform("com.google.firebase:firebase-bom:33.16.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
     implementation("com.google.firebase:firebase-auth")
     // Continue with Google via Credential Manager (current flow).
     implementation("androidx.credentials:credentials:1.5.0")
