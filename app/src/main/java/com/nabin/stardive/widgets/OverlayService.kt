@@ -32,8 +32,11 @@ import com.nabin.stardive.shared.CursorPhase
 import com.nabin.stardive.shared.CursorStyle
 import com.nabin.stardive.shared.SettingsStore
 import com.nabin.stardive.shared.DiagnosticsLog
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RectF
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -572,7 +575,7 @@ class OverlayService : Service() {
                     paint.color = Color.WHITE
                     canvas.drawCircle(cx, cy, 10 * d, paint)
                 }
-                else -> drawCompanion(canvas, cx, cy, d)
+                else -> if (!drawSticker(canvas, cx, cy, d)) drawCompanion(canvas, cx, cy, d)
             }
             if (cursor.label.isNotBlank() && cursor.phase != CursorPhase.TYPING) {
                 paint.style = Paint.Style.FILL
@@ -586,6 +589,68 @@ class OverlayService : Service() {
                 paint.textAlign = Paint.Align.CENTER
                 canvas.drawText(text, cx, cy + 90 * d, paint)
             }
+        }
+
+        private val stickerCache = mutableMapOf<String, Bitmap?>()
+
+        /** Personal sticker pack (assets/cursors/, gitignored, absent
+         *  from public builds). Returns false to fall back to the
+         *  drawn original character. */
+        private fun drawSticker(canvas: Canvas, cx: Float, cy: Float, d: Float): Boolean {
+            val dir = CompanionLogic.stickerAssetDir(style) ?: return false
+            val index = CompanionLogic.stickerPoseIndex(pose)
+            val key = "$dir/pose$index"
+            val bitmap = stickerCache.getOrPut(key) {
+                runCatching {
+                    context.assets.open("cursors/$key.png").use {
+                        BitmapFactory.decodeStream(it)
+                    }
+                }.getOrNull()
+            } ?: return false
+            val t = System.currentTimeMillis()
+            val bob = if (pose == CompanionPose.IDLE || pose == CompanionPose.LISTENING)
+                (kotlin.math.sin(t / 280.0) * 3 * d).toFloat() else 0f
+            val shake = if (pose == CompanionPose.ERROR)
+                (kotlin.math.sin(t / 40.0) * 4 * d).toFloat() else 0f
+            if (pose == CompanionPose.LISTENING) {
+                paint.style = Paint.Style.STROKE
+                paint.color = accent()
+                for (i in 1..2) {
+                    paint.alpha = 160 - i * 55
+                    paint.strokeWidth = 2.5f * d
+                    canvas.drawCircle(cx, cy, (52 + i * 16 + level * 14) * d, paint)
+                }
+                paint.alpha = 255
+            }
+            val h = 118 * d
+            val w = h * bitmap.width / bitmap.height
+            // Anchor: pointing fingertip / palm lands on the target
+            // for acting poses; other poses centre on it.
+            val (ax, ay) = when (index) {
+                0, 3 -> 0.16f to 0.40f
+                5 -> 0.22f to 0.30f
+                1 -> 0.82f to 0.22f
+                6 -> 0.20f to 0.55f
+                else -> 0.5f to 0.5f
+            }
+            val left = cx - ax * w + shake
+            val top = cy - ay * h + bob
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(70, 0, 0, 0)
+            canvas.drawOval(RectF(left + w * 0.2f, top + h * 0.94f,
+                left + w * 0.8f, top + h * 1.02f), paint)
+            canvas.drawBitmap(bitmap, null, RectF(left, top, left + w, top + h),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            if (pose == CompanionPose.ERROR) {
+                paint.style = Paint.Style.FILL
+                paint.color = Color.rgb(244, 63, 94)
+                canvas.drawCircle(cx + 46 * d, cy - 52 * d, 13 * d, paint)
+                paint.color = Color.WHITE
+                paint.textSize = 16 * d
+                paint.textAlign = Paint.Align.CENTER
+                canvas.drawText("!", cx + 46 * d, cy - 46 * d, paint)
+            }
+            return true
         }
 
         private fun drawTeardrop(canvas: Canvas, cx: Float, cy: Float, d: Float) {

@@ -334,6 +334,32 @@ object CompanionLogic {
     fun showsCompanionWhenIdle(style: CursorStyle): Boolean =
         style == CursorStyle.ROBOT || style == CursorStyle.WEB_HERO ||
             style == CursorStyle.HOODED_MONARCH
+
+    /** Personal sticker pack folder under assets/cursors/, or null.
+     *  The pack is gitignored and absent from public builds, which
+     *  fall back to the drawn original characters. */
+    fun stickerAssetDir(style: CursorStyle): String? = when (style) {
+        CursorStyle.ROBOT -> "robot"
+        CursorStyle.WEB_HERO -> "webhero"
+        CursorStyle.HOODED_MONARCH -> "monarch"
+        else -> null
+    }
+
+    /** 3x3 sticker-sheet pose index for a state: 0 pointing,
+     *  1 jump/energy, 2 thumbs-up, 3 pointing, 4 crouch, 5 palm,
+     *  6 fly, 7 sitting, 8 fists. */
+    fun stickerPoseIndex(pose: CompanionPose): Int = when (pose) {
+        CompanionPose.WORKING -> 0
+        CompanionPose.SCROLLING -> 6
+        CompanionPose.TYPING -> 1
+        CompanionPose.DONE -> 2
+        CompanionPose.THINKING -> 4
+        CompanionPose.LISTENING -> 5
+        CompanionPose.CONFIRM -> 5
+        CompanionPose.PAUSED -> 7
+        CompanionPose.ERROR -> 8
+        CompanionPose.IDLE -> 2
+    }
 }
 
 /** Background-survival + default-assistant pure logic. */

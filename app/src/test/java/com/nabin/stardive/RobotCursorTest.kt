@@ -63,6 +63,24 @@ class RobotCursorTest {
             CompanionLogic.poseFor(CursorPhase.CLICK, countdown = 3, running = true))
     }
 
+    @Test fun stickerPackMapping() {
+        assertEquals("robot", CompanionLogic.stickerAssetDir(CursorStyle.ROBOT))
+        assertEquals("webhero", CompanionLogic.stickerAssetDir(CursorStyle.WEB_HERO))
+        assertEquals("monarch", CompanionLogic.stickerAssetDir(CursorStyle.HOODED_MONARCH))
+        assertEquals(null, CompanionLogic.stickerAssetDir(CursorStyle.TEARDROP))
+        assertEquals(null, CompanionLogic.stickerAssetDir(CursorStyle.DOT))
+        assertEquals(0, CompanionLogic.stickerPoseIndex(CompanionPose.WORKING))
+        assertEquals(6, CompanionLogic.stickerPoseIndex(CompanionPose.SCROLLING))
+        assertEquals(1, CompanionLogic.stickerPoseIndex(CompanionPose.TYPING))
+        assertEquals(2, CompanionLogic.stickerPoseIndex(CompanionPose.DONE))
+        assertEquals(4, CompanionLogic.stickerPoseIndex(CompanionPose.THINKING))
+        assertEquals(5, CompanionLogic.stickerPoseIndex(CompanionPose.LISTENING))
+        assertEquals(5, CompanionLogic.stickerPoseIndex(CompanionPose.CONFIRM))
+        assertEquals(7, CompanionLogic.stickerPoseIndex(CompanionPose.PAUSED))
+        assertEquals(8, CompanionLogic.stickerPoseIndex(CompanionPose.ERROR))
+        assertEquals(2, CompanionLogic.stickerPoseIndex(CompanionPose.IDLE))
+    }
+
     @Test fun posePriority() {
         // Countdown (risky confirm) beats everything; error/done only
         // when not running; action phase beats listening.

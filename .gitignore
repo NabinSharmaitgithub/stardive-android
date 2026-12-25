@@ -25,3 +25,8 @@ signing.properties
 .DS_Store
 *.log
 !gradle/wrapper/gradle-wrapper.jar
+
+# Personal cursor sticker pack — third-party character images, never
+# commit to the public repo; public builds use drawn originals.
+app/src/main/assets/cursors/
+cursor-preview-v1.3.2.png

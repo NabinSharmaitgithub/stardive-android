@@ -67,6 +67,14 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
    Send/Post — that guard is enforced in code, not just the prompt.
 
 
+
+> **Personal cursor sticker pack (v1.3.2):** if `app/src/main/assets/cursors/`
+> contains pose PNGs (generated locally by `scripts/make-cursor-assets.py`
+> from your own sticker sheets), the companion cursor uses those exact
+> images, one pose per state. The pack is gitignored and **not included
+> in this public repo or public releases** — public builds automatically
+> fall back to the original drawn characters.
+
 ## What's new in v1.3.1 — companion cursor styles
 
 The agent cursor is now a chibi companion character (Settings →
