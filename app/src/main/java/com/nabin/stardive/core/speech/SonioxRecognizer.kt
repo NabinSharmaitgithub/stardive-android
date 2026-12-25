@@ -61,7 +61,7 @@ class SonioxRecognizer(
     private val backlog = ArrayDeque<ByteArray>()
     private var backlogBytes = 0
 
-    private val client = OkHttpClient.Builder()
+    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // streaming socket
         .build()

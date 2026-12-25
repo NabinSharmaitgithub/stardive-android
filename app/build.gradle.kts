@@ -16,8 +16,8 @@ android {
         applicationId = "com.nabin.stardive"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.3.4"
+        versionCode = 10
+        versionName = "1.3.5"
     }
 
     // Release signing comes from the environment or a gitignored
@@ -49,7 +49,8 @@ android {
             if (releaseSigning.storeFile != null) {
                 signingConfig = releaseSigning
             }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -100,5 +101,4 @@ dependencies {
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
 
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
 }

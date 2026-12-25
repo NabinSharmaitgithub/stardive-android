@@ -54,8 +54,12 @@ data class StardiveSettings(
         } else if (provider == "openrouter") modelChain()
         else listOf(effectiveModel())
     fun effectiveBaseUrl(): String =
-        if (provider == "custom") customBaseUrl.trim().trimEnd('/')
-        else customBaseUrl.trim().ifBlank { Providers.byId(provider).defaultBaseUrl }.trimEnd('/')
+        // Hosted providers always use their official endpoint so a
+        // tampered/custom base URL can never exfiltrate the API key.
+        // Only custom/local providers honour the editable base URL.
+        if (provider in setOf("custom", "ollama", "lmstudio", "vllm"))
+            customBaseUrl.trim().ifBlank { Providers.byId(provider).defaultBaseUrl }.trimEnd('/')
+        else Providers.byId(provider).defaultBaseUrl
     /** Ordered model IDs to try. Automatic mirrors the original iOS app. */
     fun modelChain(): List<String> = when (modelMode) {
         MODE_AUTOMATIC -> AUTOMATIC_MODELS
@@ -203,12 +207,14 @@ class SettingsStore(context: Context) {
 
     fun brainToken(): String {
         secret(BRAIN_SECRET)?.takeIf { it.isNotBlank() }?.let { return it }
-        val token = java.util.UUID.randomUUID().toString().replace("-", "")
+        val token = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
         saveSecret(BRAIN_SECRET, token)
         return token
     }
     fun rotateBrainToken(): String {
-        val token = java.util.UUID.randomUUID().toString().replace("-", "")
+        val token = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
         saveSecret(BRAIN_SECRET, token)
         return token
     }

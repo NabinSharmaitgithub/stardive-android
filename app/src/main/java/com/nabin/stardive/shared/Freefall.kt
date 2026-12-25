@@ -82,19 +82,17 @@ object Providers {
     fun isLocalBaseUrl(url: String): Boolean {
         val host = url.substringAfter("://").substringBefore('/').substringBefore(':')
             .lowercase().trim('[', ']')
-        if (host in setOf("127.0.0.1", "localhost", "::1")) return true
-        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
-        if (parts.size != 4) return false
-        return parts[0] == 10 || parts[0] == 192 && parts[1] == 168 ||
-            parts[0] == 172 && parts[1] in 16..31
+        // Cleartext http is loopback-only (network security config
+        // enforces the same). LAN servers must use https or a tunnel.
+        return host in setOf("127.0.0.1", "localhost", "::1", "10.0.2.2")
     }
 
     fun baseUrlError(url: String): String? = when {
         url.isBlank() -> "Enter a base URL, e.g. http://192.168.1.10:11434/v1"
         url.startsWith("https://") -> null
         url.startsWith("http://") && isLocalBaseUrl(url) -> null
-        url.startsWith("http://") -> "Plain http is only allowed to your own computer (loopback/LAN). Use https for hosted providers."
-        else -> "Base URL must start with https:// (or http:// to a local/LAN server)."
+        url.startsWith("http://") -> "Plain http is only allowed to loopback (127.0.0.1/localhost). Use https otherwise."
+        else -> "Base URL must start with https:// (or http://127.0.0.1 for a local server)."
     }
 }
 

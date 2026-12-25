@@ -45,8 +45,8 @@ class FreefallParityTest {
 
     @Test fun localBaseUrls() {
         assertTrue(Providers.isLocalBaseUrl("http://127.0.0.1:11434/v1"))
-        assertTrue(Providers.isLocalBaseUrl("http://192.168.1.10:1234/v1"))
-        assertTrue(Providers.isLocalBaseUrl("http://10.0.0.5:8000/v1"))
+        assertFalse(Providers.isLocalBaseUrl("http://192.168.1.10:1234/v1"))
+        assertFalse(Providers.isLocalBaseUrl("http://10.0.0.5:8000/v1"))
         assertFalse(Providers.isLocalBaseUrl("http://example.com/v1"))
         assertEquals(null, Providers.baseUrlError("https://api.openai.com/v1"))
         assertTrue(Providers.baseUrlError("http://example.com/v1") != null)

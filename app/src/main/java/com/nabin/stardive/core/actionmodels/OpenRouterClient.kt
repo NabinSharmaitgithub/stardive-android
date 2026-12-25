@@ -25,6 +25,7 @@ object OpenRouterClient {
     suspend fun testConnection(apiKey: String): String = withContext(Dispatchers.IO) {
         val conn = (URL("$BASE/auth/key").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 15_000
             setRequestProperty("Authorization", "Bearer $apiKey")
@@ -102,6 +103,7 @@ object OpenRouterClient {
 
         val conn = (URL("$BASE/chat/completions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 20_000
             readTimeout = 90_000
             doOutput = true

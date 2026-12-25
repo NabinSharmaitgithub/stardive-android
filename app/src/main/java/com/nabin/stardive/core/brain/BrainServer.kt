@@ -6,6 +6,8 @@ import com.nabin.stardive.shared.AgentState
 import com.nabin.stardive.shared.DiagnosticsLog
 import com.nabin.stardive.shared.SessionLog
 import com.nabin.stardive.shared.SettingsStore
+import com.nabin.stardive.shared.RateLimiter
+import com.nabin.stardive.shared.SecurityChecks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +35,9 @@ object BrainServer {
     const val PORT = 8791
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+    private val limiter = RateLimiter(30, 60_000)
+    private val authLimiter = RateLimiter(10, 60_000)
     @Volatile var running: Boolean = false
         private set
 
@@ -41,7 +46,7 @@ object BrainServer {
         val appContext = context.applicationContext
         job = scope.launch {
             runCatching {
-                ServerSocket(PORT, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+                ServerSocket(PORT, 5, InetAddress.getByName("127.0.0.1")).also { serverSocket = it }.use { server ->
                     running = true
                     DiagnosticsLog.log("Brain server on 127.0.0.1:$PORT (token required)")
                     while (true) {
@@ -57,6 +62,8 @@ object BrainServer {
     }
 
     fun stop() {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
         job?.cancel()
         job = null
         running = false
@@ -64,6 +71,7 @@ object BrainServer {
 
     private fun handle(context: Context, socket: Socket) {
         socket.use { s ->
+            s.soTimeout = 5_000
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
             val requestLine = reader.readLine() ?: return
             val parts = requestLine.split(" ")
@@ -71,8 +79,10 @@ object BrainServer {
             val path = parts.getOrNull(1).orEmpty()
             var auth = ""
             var length = 0
+            var headerLines = 0
             while (true) {
                 val line = reader.readLine() ?: break
+                if (++headerLines > 64 || line.length > 8192) return
                 if (line.isBlank()) break
                 val lower = line.lowercase()
                 if (lower.startsWith("authorization:")) auth = line.substringAfter(':').trim()
@@ -80,6 +90,7 @@ object BrainServer {
                     length = line.substringAfter(':').trim().toIntOrNull() ?: 0
                 }
             }
+            if (length < 0 || length > 16_384) return
             val body = if (length > 0) {
                 val buf = CharArray(length)
                 var read = 0
@@ -97,15 +108,21 @@ object BrainServer {
             fun respond(code: Int, text: String, type: String = "application/json") {
                 val bytes = text.toByteArray(Charsets.UTF_8)
                 out.write(
-                    ("HTTP/1.1 $code\r\nContent-Type: $type\r\n" +
+                    ("HTTP/1.1 $code\r\nContent-Type: $type\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n" +
                         "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
                         .toByteArray(Charsets.UTF_8)
                 )
                 out.write(bytes)
                 out.flush()
             }
-            if (auth != expected) {
-                respond(401, """{"error":"unauthorized"}""")
+            if (!SecurityChecks.constantTimeEquals(auth, expected)) {
+                if (!authLimiter.allow(System.currentTimeMillis())) {
+                    respond(429, """{"error":"too many attempts"}""")
+                } else respond(401, """{"error":"unauthorized"}""")
+                return
+            }
+            if (!limiter.allow(System.currentTimeMillis())) {
+                respond(429, """{"error":"rate limited"}""")
                 return
             }
             when {
@@ -123,7 +140,7 @@ object BrainServer {
                     val command = runCatching {
                         JSONObject(body).optString("command")
                     }.getOrDefault("")
-                    if (command.isBlank()) {
+                    if (SecurityChecks.validExternalCommand(command) == null) {
                         respond(400, """{"error":"missing command"}""")
                     } else {
                         // Same entry point as voice/typed: login gate,

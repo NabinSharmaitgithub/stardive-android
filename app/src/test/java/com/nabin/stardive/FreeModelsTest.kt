@@ -17,7 +17,7 @@ class FreeModelsTest {
         assertTrue(FreeModels.isFree("ollama", "llama3.1"))
         assertTrue(FreeModels.isFree("lmstudio", "local-model"))
         assertTrue(FreeModels.isFree("demo", "demo"))
-        assertTrue(FreeModels.isFree("custom", "x", "http://192.168.1.10:11434/v1"))
+        assertTrue(FreeModels.isFree("custom", "x", "http://127.0.0.1:11434/v1"))
     }
 
     @Test fun paidClassification() {

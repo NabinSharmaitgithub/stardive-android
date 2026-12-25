@@ -1,6 +1,6 @@
 package com.nabin.stardive.shared
 
-import org.json.JSONObject
+import com.nabin.stardive.core.speech.JsonMini
 
 /** One free model in the Free Models browser (v1.3.4). */
 data class FreeModelEntry(
@@ -15,34 +15,40 @@ object FreeModelCatalog {
     const val OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
     /**
-     * Parse OpenRouter's public models list, keeping only free models:
-     * pricing prompt+completion both zero, or an id ending in :free.
-     * Vision = architecture modality / input_modalities includes image.
-     * Sorted vision first, then by name.
+     * Parse OpenRouter's public models list, keeping only free models.
+     * Uses JsonMini, NOT org.json: AGP unit tests put the android.jar
+     * stub org.json first on the classpath, so org.json throws
+     * "Stub!" on CI while passing locally with the real jar first
+     * (CI run #18). Pure-Kotlin parsing is deterministic everywhere.
      */
     fun parseOpenRouter(json: String): List<FreeModelEntry> {
-        val data = JSONObject(json).optJSONArray("data") ?: return emptyList()
+        val root = JsonMini.parse(json) as? Map<*, *> ?: return emptyList()
+        val data = root["data"] as? List<*> ?: return emptyList()
         val out = mutableListOf<FreeModelEntry>()
-        for (i in 0 until data.length()) {
-            val m = data.optJSONObject(i) ?: continue
-            val id = m.optString("id").trim()
+        for (item in data) {
+            val m = item as? Map<*, *> ?: continue
+            val id = (m["id"] as? String)?.trim().orEmpty()
             if (id.isBlank()) continue
-            val pricing = m.optJSONObject("pricing")
-            fun price(key: String): Double? =
-                pricing?.optString(key)?.toDoubleOrNull()
+            val pricing = m["pricing"] as? Map<*, *>
+            fun price(key: String): Double? = when (val v = pricing?.get(key)) {
+                is Number -> v.toDouble()
+                is String -> v.toDoubleOrNull()
+                else -> null
+            }
             val zeroPriced = price("prompt") == 0.0 && price("completion") == 0.0
             if (!zeroPriced && !id.endsWith(":free")) continue
-            val arch = m.optJSONObject("architecture")
-            val modality = arch?.optString("modality").orEmpty()
-            val inputs = arch?.optJSONArray("input_modalities")
-            val vision = "image" in modality || (inputs != null &&
-                (0 until inputs.length()).any { inputs.optString(it) == "image" })
+            val arch = m["architecture"] as? Map<*, *>
+            val modality = arch?.get("modality") as? String ?: ""
+            val inputs = arch?.get("input_modalities") as? List<*>
+            val vision = "image" in modality ||
+                (inputs?.any { it == "image" } == true)
             out += FreeModelEntry(
                 id = id,
-                name = m.optString("name").ifBlank { id },
-                contextLength = m.optInt("context_length", 0),
+                name = (m["name"] as? String)?.ifBlank { id } ?: id,
+                contextLength = (m["context_length"] as? Number)?.toInt() ?: 0,
                 vision = vision,
-                providerLabel = id.substringBefore('/').replaceFirstChar { it.uppercase() }
+                providerLabel = id.substringBefore('/')
+                    .replaceFirstChar { it.uppercase() }
             )
         }
         return out.sortedWith(compareByDescending<FreeModelEntry> { it.vision }
@@ -50,7 +56,7 @@ object FreeModelCatalog {
     }
 
     fun filter(entries: List<FreeModelEntry>, query: String,
-               visionOnly: Boolean?, ): List<FreeModelEntry> {
+               visionOnly: Boolean?): List<FreeModelEntry> {
         val q = query.trim().lowercase()
         return entries.filter { e ->
             (visionOnly == null || e.vision == visionOnly) &&

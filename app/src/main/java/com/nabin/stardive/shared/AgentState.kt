@@ -62,7 +62,7 @@ object DiagnosticsLog {
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun log(message: String, isError: Boolean = false) {
-        val entry = DiagnosticEntry(timeFormat.format(Date()), message, isError)
+        val entry = DiagnosticEntry(timeFormat.format(Date()), SecretRedactor.redact(message), isError)
         _entries.update { (listOf(entry) + it).take(50) }
         if (isError) {
             _lastError.value = message
@@ -85,7 +85,7 @@ object SessionLog {
     fun record(phase: String, message: String, latencyMs: Long? = null) {
         val e = SessionEvent(
             System.currentTimeMillis(), phase,
-            SessionLogFormat.redactTyped(message), latencyMs
+            SecretRedactor.redact(SessionLogFormat.redactTyped(message)), latencyMs
         )
         _events.update { (it + e).takeLast(500) }
     }

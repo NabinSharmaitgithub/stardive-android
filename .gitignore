@@ -30,3 +30,12 @@ signing.properties
 # commit to the public repo; public builds use drawn originals.
 app/src/main/assets/cursors/
 cursor-preview-v1.3.2.png
+
+# Secrets / env / credentials — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+service-account*.json

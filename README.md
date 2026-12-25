@@ -68,6 +68,21 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.5 — security hardening
+
+Audited against two security reels (bot probes + 18 vibe-code
+vulnerabilities) with the Cloudflare security-audit skill; full
+item-by-item verdicts in
+[docs/security-reel-checklist.md](docs/security-reel-checklist.md).
+Highlights: deep-link commands now require in-app confirmation,
+cleartext traffic off except loopback, brain-server rate limits +
+constant-time token, hosted-provider endpoints pinned (keys can't be
+redirected), log redaction, clipboard cleared after paste, never
+types into password fields, prompt-injection hardening, R8 release
+minification, FLAG_SECURE on login/Settings. Also fixes CI unit
+tests (org.json stub on AGP test classpath — catalog now parses with
+the pure-Kotlin JsonMini).
+
 ## What's new in v1.3.4 — always use free models
 
 **Settings → Models → Always use free models** is **on by default**.

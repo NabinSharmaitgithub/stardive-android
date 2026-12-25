@@ -94,7 +94,7 @@ fun FreeModelsView(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val client = OkHttpClient.Builder()
+                    val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
                         .connectTimeout(15, TimeUnit.SECONDS)
                         .readTimeout(30, TimeUnit.SECONDS).build()
                     client.newCall(

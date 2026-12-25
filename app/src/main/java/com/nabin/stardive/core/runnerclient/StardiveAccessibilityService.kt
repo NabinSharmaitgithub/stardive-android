@@ -322,6 +322,7 @@ class StardiveAccessibilityService : AccessibilityService() {
     private fun typeTextInternal(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val focused = findFocusedEditable(root) ?: findFirstEditable(root)
+        if (focused?.isPassword == true) return false // never type credentials
         if (focused != null) {
             val existing = focused.text?.toString().orEmpty()
             val combined = if (existing.isBlank() || existing == focused.hintText?.toString()) {
@@ -337,8 +338,24 @@ class StardiveAccessibilityService : AccessibilityService() {
             if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
             // Paste fallback.
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("stardive", text))
-            if (focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+            val clip = ClipData.newPlainText("stardive", text)
+            if (Build.VERSION.SDK_INT >= 33) {
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+            clipboard.setPrimaryClip(clip)
+            val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            // Never leave typed text sitting in the clipboard.
+            android.os.Handler(mainLooper).postDelayed({
+                runCatching {
+                    if (clipboard.primaryClip?.description?.label == "stardive") {
+                        if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
+                        else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                }
+            }, 1500)
+            if (pasted) return true
         }
         return false
     }

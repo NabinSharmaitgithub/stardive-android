@@ -189,6 +189,7 @@ object ProviderClient {
                 JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", JSONObject()
                 .put("temperature", 0.1).put("maxOutputTokens", 2000))
+        require(model.matches(Regex("[A-Za-z0-9._-]+"))) { "Invalid model id" }
         val url = "$baseUrl/models/$model:streamGenerateContent?alt=sse"
         val headers = mapOf(
             "Content-Type" to "application/json",
@@ -216,6 +217,7 @@ object ProviderClient {
     ): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 20_000
             readTimeout = 90_000
             doOutput = true
@@ -268,6 +270,7 @@ object ProviderClient {
     ): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
+            instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 15_000
             headers.forEach { (k, v) -> setRequestProperty(k, v) }

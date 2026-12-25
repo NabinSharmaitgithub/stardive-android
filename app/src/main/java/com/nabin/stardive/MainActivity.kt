@@ -17,6 +17,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import android.view.WindowManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -50,6 +54,7 @@ import com.nabin.stardive.core.brain.BrainServer
 class MainActivity : ComponentActivity() {
 
     private lateinit var store: SettingsStore
+    private val pendingExternal = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -140,6 +145,30 @@ class MainActivity : ComponentActivity() {
                 // Required login gate: Talk is unreachable signed out
                 // (and TalkSession/AgentController enforce it too).
                 val gate = AuthGate.evaluate(authUser)
+                DisposableEffect(gate, showingSettings) {
+                    if (gate != GateState.ALLOWED || showingSettings) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    onDispose { }
+                }
+                pendingExternal.value?.let { external ->
+                    AlertDialog(
+                        onDismissRequest = { pendingExternal.value = null },
+                        title = { Text("Run external command?") },
+                        text = { Text("\"$external\"\n\nAnother app or link sent this. It runs only if you tap Run.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                pendingExternal.value = null
+                                AgentController.run(this@MainActivity, external)
+                            }) { Text("Run") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingExternal.value = null }) { Text("Cancel") }
+                        }
+                    )
+                }
                 if (gate == GateState.SIGNED_OUT) {
                     LoginView()
                 } else if (gate == GateState.NEEDS_VERIFICATION && authUser != null) {
@@ -177,7 +206,10 @@ class MainActivity : ComponentActivity() {
                         onOpenPrivacy = { showingPrivacy = true },
                         onBrowseFreeModels = { showingFreeModels = true },
                         onOpenUrl = { url ->
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            val uri = Uri.parse(url)
+                            if (uri.scheme == "https") {
+                                startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            }
                         },
                         onDone = {
                             showingSettings = false
@@ -229,14 +261,16 @@ class MainActivity : ComponentActivity() {
         handleCommandIntent(intent)
     }
 
-    /** stardive://command?text=... or ACTION_SEND text -> same gate as voice. */
+    /** stardive://command?text=... — any app/page can fire this link,
+     *  so it NEVER runs silently: the user confirms the exact text in
+     *  app first (then login + safety gates still apply). Intent
+     *  extras are ignored — only the documented deep link counts. */
     private fun handleCommandIntent(intent: Intent?) {
-        val command = intent?.data?.getQueryParameter("text")
-            ?: intent?.getStringExtra("command")
-            ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
-        if (!command.isNullOrBlank()) {
-            window.decorView.post { AgentController.run(this, command) }
-        }
+        val data = intent?.data ?: return
+        if (data.scheme != "stardive" || data.host != "command") return
+        val command = com.nabin.stardive.shared.SecurityChecks
+            .validExternalCommand(data.getQueryParameter("text")) ?: return
+        window.decorView.post { pendingExternal.value = command }
     }
 
     private fun currentSetup(): SetupStatus = SetupStatus(
