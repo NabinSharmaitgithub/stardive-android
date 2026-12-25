@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity() {
                             DisclosureGate.NextStep.SHOW_DISCLOSURE ->
                                 showingDisclosure = true
                             DisclosureGate.NextStep.OPEN_ACCESSIBILITY_SETTINGS ->
-                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                startActivity(StardiveAccessibilityService.settingsIntent(this@MainActivity))
                         }
                     },
                     overlay = {
@@ -201,7 +201,7 @@ class MainActivity : ComponentActivity() {
                         onConsent = {
                             store.setAccessibilityDisclosureAccepted()
                             showingDisclosure = false
-                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            startActivity(StardiveAccessibilityService.settingsIntent(this@MainActivity))
                         },
                         onDecline = { showingDisclosure = false }
                     )
@@ -230,6 +230,7 @@ class MainActivity : ComponentActivity() {
             this, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED,
         accessibility = StardiveAccessibilityService.isEnabled(),
+        accessibilityState = StardiveAccessibilityService.healthState(this),
         overlay = OverlayService.canDrawOverlays(this),
         notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
         apiKey = com.nabin.stardive.shared.Providers.byId(store.load().provider).let { !it.needsKey || store.hasProviderKey(it.id) }

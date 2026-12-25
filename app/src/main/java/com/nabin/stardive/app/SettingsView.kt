@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import com.nabin.stardive.core.actionmodels.OpenRouterClient
 import com.nabin.stardive.core.actionmodels.ProviderClient
 import com.nabin.stardive.shared.AgentMode
+import com.nabin.stardive.shared.CursorStyle
 import com.nabin.stardive.shared.Providers
 import com.nabin.stardive.shared.SessionLog
 import androidx.compose.ui.platform.LocalContext
@@ -476,6 +477,55 @@ fun SettingsView(
                         ToggleRow("Show agent cursor", settings.showCursor) {
                             onSettingsChange(settings.copy(showCursor = it))
                         }
+                        Text(
+                            "Cursor style",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        CursorStyle.entries.chunked(3).forEach { rowStyles ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowStyles.forEach { style ->
+                                val selected =
+                                    CursorStyle.fromId(settings.cursorStyle) == style
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (selected) Glass.accentBlue
+                                            else MaterialTheme.colorScheme.onBackground
+                                                .copy(alpha = 0.08f)
+                                        )
+                                        .clickable {
+                                            onSettingsChange(
+                                                settings.copy(cursorStyle = style.id))
+                                        }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        style.label,
+                                        color = if (selected) Color.White
+                                        else MaterialTheme.colorScheme.onBackground,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold
+                                        else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                        }
+                        Text(
+                            "Robot, Web Hero and Hooded Monarch are original " +
+                                "Stardive companions " +
+                                "that pose for listening, thinking, working, " +
+                                "scrolling, typing, paused, error, done and confirm.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                        )
                         val overlayContext = LocalContext.current
                         Button(
                             onClick = {
@@ -1009,7 +1059,54 @@ private fun DoctorSection(
             }
         }
         row("Microphone", setup.microphone, "allow it in setup above")
-        row("Accessibility (Stardive Agent)", setup.accessibility, "enable in system Settings")
+        // Three accessibility states: off / toggle ON but service
+        // stopped ("malfunctioning") / running. Never tell the user
+        // to "allow" it when the toggle is already on.
+        val a11yContext = LocalContext.current
+        val a11yState = setup.accessibilityState
+        row(
+            com.nabin.stardive.shared.AccessibilityHealthLogic.label(a11yState),
+            a11yState == com.nabin.stardive.shared.AccessibilityHealthState.RUNNING,
+            com.nabin.stardive.shared.AccessibilityHealthLogic.guidance(a11yState)
+        )
+        val a11ySnapshot = remember {
+            com.nabin.stardive.shared.AccessibilityHealthStore.snapshot(a11yContext)
+        }
+        Text(a11ySnapshot.describe(), style = MaterialTheme.typography.bodySmall)
+        if (a11ySnapshot.lastCrash.isNotBlank()) {
+            Text(
+                "Last accessibility crash:\n" +
+                    a11ySnapshot.lastCrash.lineSequence().take(4).joinToString("\n"),
+                style = MaterialTheme.typography.bodySmall,
+                color = Glass.dangerRed
+            )
+        }
+        if (a11yState != com.nabin.stardive.shared.AccessibilityHealthState.RUNNING) {
+            Button(onClick = {
+                runCatching {
+                    a11yContext.startActivity(
+                        com.nabin.stardive.core.runnerclient
+                            .StardiveAccessibilityService.settingsIntent(a11yContext))
+                }.onFailure {
+                    a11yContext.startActivity(android.content.Intent(
+                        android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    if (a11yState ==
+                        com.nabin.stardive.shared.AccessibilityHealthState.ON_NOT_RUNNING)
+                        "Open Stardive Agent — toggle off, then on"
+                    else "Open Stardive Agent accessibility settings"
+                )
+            }
+            Text(
+                "Greyed out? App info → ⋮ → Allow restricted settings, " +
+                    "then enable. HyperOS persistence: Autostart ON · " +
+                    "Battery: No restrictions · lock Stardive in Recents.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+            )
+        }
         row("Display over other apps (pill)", setup.overlay, "allow in system Settings")
         row("Notifications", setup.notifications, "allow for Stop action")
         row("Provider: ${spec.label}, model ${settings.effectiveModel()}",

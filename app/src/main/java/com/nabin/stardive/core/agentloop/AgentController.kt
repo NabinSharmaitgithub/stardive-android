@@ -175,7 +175,15 @@ object AgentController {
         }
 
         if (service == null && !isDemo) {
-            failEarly("Accessibility service is off — enable “Stardive Agent” in Settings first.")
+            val state = StardiveAccessibilityService.healthState(context)
+            failEarly(
+                if (state == com.nabin.stardive.shared.AccessibilityHealthState.ON_NOT_RUNNING)
+                    "Accessibility toggle is ON but the service stopped " +
+                        "(malfunctioning). Toggle “Stardive Agent” off and " +
+                        "back on, then try again."
+                else
+                    "Accessibility service is off — enable “Stardive Agent” in Settings first."
+            )
             return
         }
         if (spec.needsKey && apiKey.isNullOrBlank()) {
@@ -221,6 +229,29 @@ object AgentController {
             var step = 0
             while (step < settings.maxSteps && outcome == Outcome.CONTINUE) {
                 step++
+                // Service may have died mid-command (HyperOS kill /
+                // crash): wait briefly for it to rebind and resume
+                // instead of crashing on a stale instance.
+                if (StardiveAccessibilityService.instance == null) {
+                    AgentState.update {
+                        it.copy(doing = "Accessibility service stopped — waiting for it to restart…")
+                    }
+                    var waitedMs = 0
+                    while (StardiveAccessibilityService.instance == null &&
+                        waitedMs < 10000) {
+                        delay(500); waitedMs += 500
+                    }
+                    if (StardiveAccessibilityService.instance == null) {
+                        outcome = Outcome.FAILED
+                        finalMessage =
+                            "Accessibility service stopped and did not restart. " +
+                                "Toggle “Stardive Agent” off and back on, enable " +
+                                "Autostart + Battery: No restrictions, then retry."
+                        break
+                    }
+                    DiagnosticsLog.log("Accessibility service rebound — resuming")
+                }
+                val service = StardiveAccessibilityService.instance!!
                 // Let the UI settle after the previous round's actions.
                 if (step > 1) delay(700)
                 if (ExcludeList.isExcluded(service!!.foregroundPackage, settings.excludedApps)) {

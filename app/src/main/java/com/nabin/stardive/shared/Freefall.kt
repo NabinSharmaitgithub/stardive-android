@@ -281,6 +281,61 @@ object CursorLogic {
     }
 }
 
+
+/** Cursor/companion styles (v1.3.1). Robot and Web Hero are original
+ *  characters drawn programmatically in OverlayService — no third-party
+ *  artwork, logos or emblems are bundled. */
+enum class CursorStyle(val id: String, val label: String) {
+    ROBOT("robot", "Robot"),
+    WEB_HERO("web_hero", "Web Hero"),
+    HOODED_MONARCH("hooded_monarch", "Hooded Monarch"),
+    TEARDROP("teardrop", "Teardrop"),
+    DOT("dot", "Dot");
+    companion object {
+        fun fromId(id: String?): CursorStyle =
+            entries.firstOrNull { it.id == id } ?: ROBOT
+    }
+}
+
+/** Pose shown by the Robot / Web Hero companion for each agent state. */
+enum class CompanionPose {
+    IDLE, LISTENING, THINKING, WORKING, SCROLLING,
+    TYPING, PAUSED, ERROR, DONE, CONFIRM
+}
+
+object CompanionLogic {
+    fun poseFor(
+        phase: CursorPhase,
+        countdown: Int = 0,
+        listening: Boolean = false,
+        running: Boolean = false,
+        thinking: Boolean = false,
+        paused: Boolean = false,
+        hasError: Boolean = false,
+        done: Boolean = false
+    ): CompanionPose = when {
+        countdown > 0 -> CompanionPose.CONFIRM
+        hasError && !running -> CompanionPose.ERROR
+        done && !running -> CompanionPose.DONE
+        paused -> CompanionPose.PAUSED
+        phase == CursorPhase.TYPING -> CompanionPose.TYPING
+        phase == CursorPhase.SWIPE -> CompanionPose.SCROLLING
+        phase == CursorPhase.CLICK || phase == CursorPhase.POINT ||
+            phase == CursorPhase.MOVING || phase == CursorPhase.LONG_PRESS ->
+            CompanionPose.WORKING
+        thinking -> CompanionPose.THINKING
+        listening -> CompanionPose.LISTENING
+        running -> CompanionPose.WORKING
+        else -> CompanionPose.IDLE
+    }
+
+    /** Character styles stay on screen for the whole session (like a
+     *  companion); teardrop/dot only appear while acting. */
+    fun showsCompanionWhenIdle(style: CursorStyle): Boolean =
+        style == CursorStyle.ROBOT || style == CursorStyle.WEB_HERO ||
+            style == CursorStyle.HOODED_MONARCH
+}
+
 /** Background-survival + default-assistant pure logic. */
 object LifecycleLogic {
     fun shouldRestartAfterTaskRemoved(sessionActive: Boolean, running: Boolean): Boolean =

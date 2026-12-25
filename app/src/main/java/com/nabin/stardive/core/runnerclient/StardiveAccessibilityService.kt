@@ -16,6 +16,9 @@ import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.nabin.stardive.shared.AccessibilityHealthState
+import com.nabin.stardive.shared.AccessibilityHealthStore
+import com.nabin.stardive.shared.AccessibilityHealthLogic
 import com.nabin.stardive.shared.DiagnosticsLog
 import com.nabin.stardive.core.actionmodels.ScreenElement
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -36,32 +39,75 @@ class StardiveAccessibilityService : AccessibilityService() {
     @Volatile var contentChangeCount: Long = 0
         private set
 
+    @Volatile private var lastHeartbeatAt: Long = 0L
+
+    // Bulletproof entry points: a throw here (or anywhere in this
+    // process) makes Android mark the service "malfunctioning" while
+    // the toggle stays ON, forcing a manual off/on. Nothing in the
+    // lifecycle may throw; failures are persisted for Doctor.
+    override fun onCreate() {
+        runCatching { super.onCreate() }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "onCreate", it) }
+        AccessibilityHealthStore.record(this, "created")
+    }
+
     override fun onServiceConnected() {
-        super.onServiceConnected()
+        // Minimal: publish instance first, defer everything else.
         instance = this
-        DiagnosticsLog.log("Accessibility service connected")
+        runCatching { super.onServiceConnected() }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "onServiceConnected", it) }
+        AccessibilityHealthStore.record(this, "connected", commit = true)
+        AccessibilityHealthStore.record(this, "heartbeat")
+        lastHeartbeatAt = System.currentTimeMillis()
+        runCatching { DiagnosticsLog.log("Accessibility service connected") }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        when (event?.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                event.packageName?.toString()?.let { foregroundPackage = it }
-                contentChangeCount++
+        runCatching {
+            when (event?.eventType) {
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                    event.packageName?.toString()?.let { foregroundPackage = it }
+                    contentChangeCount++
+                }
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> contentChangeCount++
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> contentChangeCount++
+            val now = System.currentTimeMillis()
+            if (now - lastHeartbeatAt > 5000L) {
+                lastHeartbeatAt = now
+                AccessibilityHealthStore.record(this, "heartbeat")
+            }
+        }.onFailure {
+            AccessibilityHealthStore.recordCrash(this, "onAccessibilityEvent", it)
         }
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        AccessibilityHealthStore.record(this, "interrupt")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        AccessibilityHealthStore.record(this, "unbind", commit = true)
+        runCatching { DiagnosticsLog.log("Accessibility service unbound", isError = true) }
+        return runCatching { super.onUnbind(intent) }.getOrDefault(false)
+    }
 
     override fun onDestroy() {
+        AccessibilityHealthStore.record(this, "destroy", commit = true)
         if (instance === this) instance = null
-        super.onDestroy()
+        runCatching { super.onDestroy() }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "onDestroy", it) }
     }
 
     // ---------- Screen reading ----------
 
-    fun collectElements(maxElements: Int = 120): List<ScreenElement> {
+    fun collectElements(maxElements: Int = 120): List<ScreenElement> =
+        runCatching { collectElementsInternal(maxElements) }
+            .onFailure {
+                AccessibilityHealthStore.recordCrash(this, "collectElements", it)
+            }
+            .getOrDefault(emptyList())
+
+    private fun collectElementsInternal(maxElements: Int = 120): List<ScreenElement> {
         val root = rootInActiveWindow ?: return emptyList()
         val found = mutableListOf<ScreenElement>()
         val seen = mutableSetOf<String>()
@@ -167,18 +213,22 @@ class StardiveAccessibilityService : AccessibilityService() {
             val gesture = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build()
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(g: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-                    override fun onCancelled(g: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null
-            )
+            val dispatched = runCatching {
+                dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(g: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+                        override fun onCancelled(g: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null
+                )
+            }.onFailure {
+                AccessibilityHealthStore.recordCrash(this, "dispatchGesture", it)
+            }.getOrDefault(false)
             if (!dispatched && cont.isActive) cont.resume(false)
         }
 
@@ -242,14 +292,18 @@ class StardiveAccessibilityService : AccessibilityService() {
                 .addStroke(GestureDescription.StrokeDescription(p1, 0, 350))
                 .addStroke(GestureDescription.StrokeDescription(p2, 0, 350))
                 .build()
-            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+            val dispatched = runCatching {
+                dispatchGesture(gesture, object : GestureResultCallback() {
                 override fun onCompleted(g: GestureDescription?) {
                     if (cont.isActive) cont.resume(true)
                 }
                 override fun onCancelled(g: GestureDescription?) {
                     if (cont.isActive) cont.resume(false)
                 }
-            }, null)
+                }, null)
+            }.onFailure {
+                AccessibilityHealthStore.recordCrash(this, "zoomGesture", it)
+            }.getOrDefault(false)
             if (!dispatched && cont.isActive) cont.resume(false)
         }
     }
@@ -260,7 +314,12 @@ class StardiveAccessibilityService : AccessibilityService() {
      * Type into the focused editable node via ACTION_SET_TEXT (appending to
      * existing text), falling back to clipboard paste. Returns success.
      */
-    fun typeText(text: String): Boolean {
+    fun typeText(text: String): Boolean =
+        runCatching { typeTextInternal(text) }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "typeText", it) }
+            .getOrDefault(false)
+
+    private fun typeTextInternal(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val focused = findFocusedEditable(root) ?: findFirstEditable(root)
         if (focused != null) {
@@ -284,7 +343,12 @@ class StardiveAccessibilityService : AccessibilityService() {
         return false
     }
 
-    fun pressEnter(): Boolean {
+    fun pressEnter(): Boolean =
+        runCatching { pressEnterInternal() }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "pressEnter", it) }
+            .getOrDefault(false)
+
+    private fun pressEnterInternal(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         val root = rootInActiveWindow ?: return false
         val focused = findFocusedEditable(root) ?: return false
@@ -315,12 +379,20 @@ class StardiveAccessibilityService : AccessibilityService() {
 
     // ---------- Global actions & app launching ----------
 
-    fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
-    fun goBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
-    fun goRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+    fun goHome(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
+        .getOrDefault(false)
+    fun goBack(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+        .getOrDefault(false)
+    fun goRecents(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+        .getOrDefault(false)
 
     /** Launch an app by (partial, case-insensitive) display name. */
-    fun openAppByName(name: String): Boolean {
+    fun openAppByName(name: String): Boolean =
+        runCatching { openAppByNameInternal(name) }
+            .onFailure { AccessibilityHealthStore.recordCrash(this, "openAppByName", it) }
+            .getOrDefault(false)
+
+    private fun openAppByNameInternal(name: String): Boolean {
         val pm: PackageManager = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, 0)
@@ -343,5 +415,16 @@ class StardiveAccessibilityService : AccessibilityService() {
             private set
 
         fun isEnabled(): Boolean = instance != null
+
+        fun isToggleOn(context: Context): Boolean =
+            AccessibilityHealthStore.isToggleOn(
+                context, StardiveAccessibilityService::class.java)
+
+        fun healthState(context: Context): AccessibilityHealthState =
+            AccessibilityHealthLogic.state(isToggleOn(context), instance != null)
+
+        fun settingsIntent(context: Context): Intent =
+            AccessibilityHealthStore.settingsIntent(
+                context, StardiveAccessibilityService::class.java)
     }
 }

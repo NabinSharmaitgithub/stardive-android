@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nabin.stardive.shared.AgentUiState
 import com.nabin.stardive.shared.StardiveSettings
+import com.nabin.stardive.shared.AccessibilityHealthLogic
+import com.nabin.stardive.shared.AccessibilityHealthState
 import com.nabin.stardive.shared.AgentMode
 
 /** Live permission/setup status, checked on every resume. */
@@ -62,7 +64,9 @@ data class SetupStatus(
     val accessibility: Boolean,
     val overlay: Boolean,
     val notifications: Boolean,
-    val apiKey: Boolean
+    val apiKey: Boolean,
+    val accessibilityState: AccessibilityHealthState =
+        AccessibilityHealthState.OFF
 ) {
     val complete: Boolean
         get() = microphone && accessibility && overlay && notifications && apiKey
@@ -369,8 +373,23 @@ fun SetupChecklist(setup: SetupStatus, actions: SetupActions) {
         )
         SetupRow(
             2, "Accessibility — “Stardive Agent”",
-            "The runner: reads the screen and taps, types and swipes for you.",
-            setup.accessibility, "Open settings", actions.accessibility
+            when (setup.accessibilityState) {
+                AccessibilityHealthState.RUNNING ->
+                    "Running — reads the screen and taps, types and swipes for you."
+                AccessibilityHealthState.ON_NOT_RUNNING ->
+                    "Toggle is ON but the service stopped (malfunctioning). " +
+                        "Toggle it off and back on; enable Autostart + " +
+                        "Battery: No restrictions so HyperOS does not kill it."
+                AccessibilityHealthState.OFF ->
+                    "The runner: reads the screen and taps, types and swipes " +
+                        "for you. " +
+                        AccessibilityHealthLogic.guidance(setup.accessibilityState)
+            },
+            setup.accessibility,
+            if (setup.accessibilityState ==
+                AccessibilityHealthState.ON_NOT_RUNNING) "Fix: toggle off/on"
+            else "Open settings",
+            actions.accessibility
         )
         SetupRow(
             3, "Display over other apps",

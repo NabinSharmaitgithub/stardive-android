@@ -25,7 +25,12 @@ import com.nabin.stardive.MainActivity
 import com.nabin.stardive.core.agentloop.AgentController
 import com.nabin.stardive.core.speech.TalkSession
 import com.nabin.stardive.shared.AgentState
+import com.nabin.stardive.shared.AgentUiState
+import com.nabin.stardive.shared.CompanionLogic
+import com.nabin.stardive.shared.CompanionPose
 import com.nabin.stardive.shared.CursorPhase
+import com.nabin.stardive.shared.CursorStyle
+import com.nabin.stardive.shared.SettingsStore
 import com.nabin.stardive.shared.DiagnosticsLog
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -56,6 +61,20 @@ class OverlayService : Service() {
     private var cursorView: CursorView? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var collectJob: Job? = null
+    private var cachedStyle: CursorStyle = CursorStyle.ROBOT
+    private var cachedShowCursor: Boolean = true
+    private var settingsCachedAt: Long = 0L
+
+    private fun cursorSettings(): Pair<Boolean, CursorStyle> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - settingsCachedAt > 1000L) {
+            val loaded = SettingsStore(this).load()
+            cachedShowCursor = loaded.showCursor
+            cachedStyle = CursorStyle.fromId(loaded.cursorStyle)
+            settingsCachedAt = now
+        }
+        return cachedShowCursor to cachedStyle
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -138,7 +157,7 @@ class OverlayService : Service() {
                 cancelButton?.visibility =
                     if (state.countdown > 0) View.VISIBLE else View.GONE
                 updateHighlight(state.highlight)
-                updateCursor(state.cursor)
+                updateCursor(state)
             }
         }
     }
@@ -363,22 +382,50 @@ class OverlayService : Service() {
         }
     }
 
-    /** Agent cursor: pointer + click ripple / swipe trail / typing /
-     *  long-press ring. Non-touchable and FLAG_SECURE so it does not
-     *  block touches and stays out of screenshots sent to the model. */
-    private fun updateCursor(cursor: com.nabin.stardive.shared.CursorState) {
+    /** Agent cursor / companion. Robot + Web Hero stay visible for
+     *  the whole session posing per state; teardrop/dot appear while
+     *  acting. Non-touchable and FLAG_SECURE so it does not block
+     *  touches and stays out of screenshots sent to the model. */
+    private fun updateCursor(state: AgentUiState) {
         if (!canDrawOverlays(this)) return
         val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        if (!cursor.visible) {
+        val (showCursor, style) = cursorSettings()
+        val cursor = state.cursor
+        val pose = CompanionLogic.poseFor(
+            phase = cursor.phase,
+            countdown = state.countdown,
+            listening = state.listening,
+            running = state.running,
+            thinking = state.doing.startsWith("Thinking"),
+            paused = state.status.contains("Paused", ignoreCase = true) ||
+                state.doing.contains("Paused", ignoreCase = true),
+            hasError = state.lastError.isNotBlank(),
+            done = state.status.startsWith("Done")
+        )
+        val sessionCompanion = CompanionLogic.showsCompanionWhenIdle(style) &&
+            (state.sessionActive || state.running || state.listening ||
+                state.countdown > 0)
+        if (!showCursor || (!cursor.visible && !sessionCompanion)) {
             cursorView?.let { runCatching { wm.removeView(it) } }
             cursorView = null
             return
         }
         val density = resources.displayMetrics.density
-        val size = (160 * density).toInt()
+        val size = (220 * density).toInt()
         val view = cursorView ?: CursorView(this).also { cursorView = it }
+        // Acting: window centred on the target so the fingertip /
+        // web-line lands exactly there. Idle companion: parked at the
+        // top-right under the pill.
+        val metrics = resources.displayMetrics
+        val targetX = if (cursor.visible) cursor.x
+            else metrics.widthPixels - (64 * density).toInt()
+        val targetY = if (cursor.visible) cursor.y
+            else (190 * density).toInt()
         view.cursor = cursor
+        view.style = style
+        view.pose = pose
+        view.level = state.level
         view.invalidate()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -394,8 +441,8 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = cursor.x - size / 2
-            y = cursor.y - size / 2
+            x = targetX - size / 2
+            y = targetY - size / 2
         }
         runCatching {
             if (view.parent == null) wm.addView(view, params)
@@ -408,35 +455,100 @@ class OverlayService : Service() {
     private class CursorView(context: Context) : View(context) {
         var cursor: com.nabin.stardive.shared.CursorState =
             com.nabin.stardive.shared.CursorState()
+        var style: CursorStyle = CursorStyle.ROBOT
+        var pose: CompanionPose = CompanionPose.IDLE
+        var level: Float = 0f
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        private fun accent(): Int = when (style) {
+            CursorStyle.WEB_HERO -> Color.argb(255, 37, 99, 235)
+            CursorStyle.HOODED_MONARCH -> Color.argb(255, 34, 197, 94)
+            CursorStyle.DOT -> Color.argb(255, 50, 214, 232)
+            else -> Color.argb(255, 242, 101, 52)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f; val cy = height / 2f
             val d = resources.displayMetrics.density
-            // Trail (swipe/scroll path), drawn relative to cursor centre.
+            val accent = accent()
+            // Gentle animation for listening rings / error shake / bob.
+            if (pose == CompanionPose.LISTENING || pose == CompanionPose.ERROR ||
+                pose == CompanionPose.IDLE) {
+                postInvalidateDelayed(60)
+            }
+            // Trail to the target, styled per character.
             if (cursor.trail.size > 1) {
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 4 * d
-                paint.color = Color.argb(200, 242, 101, 52)
                 val path = android.graphics.Path()
                 cursor.trail.forEachIndexed { i, (tx, ty) ->
                     val px = cx + (tx - cursor.x); val py = cy + (ty - cursor.y)
                     if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
-                paint.pathEffect = android.graphics.DashPathEffect(
-                    floatArrayOf(0.1f, 10 * d), 0f)
+                paint.style = Paint.Style.STROKE
                 paint.strokeCap = Paint.Cap.ROUND
-                canvas.drawPath(path, paint)
-                paint.pathEffect = null
+                when (style) {
+                    CursorStyle.WEB_HERO -> {
+                        // Web-line: pale strand with cross ticks.
+                        paint.color = Color.argb(220, 240, 244, 255)
+                        paint.strokeWidth = 2.5f * d
+                        paint.pathEffect = null
+                        canvas.drawPath(path, paint)
+                        paint.strokeWidth = 1.5f * d
+                        cursor.trail.forEach { (tx, ty) ->
+                            val px = cx + (tx - cursor.x); val py = cy + (ty - cursor.y)
+                            canvas.drawLine(px - 5 * d, py - 5 * d, px + 5 * d, py + 5 * d, paint)
+                            canvas.drawLine(px - 5 * d, py + 5 * d, px + 5 * d, py - 5 * d, paint)
+                        }
+                    }
+                    CursorStyle.HOODED_MONARCH -> {
+                        // Green energy trail with sparks.
+                        paint.color = Color.argb(200, 34, 197, 94)
+                        paint.strokeWidth = 4 * d
+                        paint.pathEffect = android.graphics.DashPathEffect(
+                            floatArrayOf(0.1f, 9 * d), 0f)
+                        canvas.drawPath(path, paint)
+                        paint.pathEffect = null
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.argb(255, 134, 239, 172)
+                        cursor.trail.forEachIndexed { i, (tx, ty) ->
+                            if (i % 2 == 0) {
+                                val px = cx + (tx - cursor.x); val py = cy + (ty - cursor.y)
+                                canvas.drawCircle(px, py - 6 * d, 2.2f * d, paint)
+                                canvas.drawCircle(px + 5 * d, py + 4 * d, 1.6f * d, paint)
+                            }
+                        }
+                    }
+                    else -> {
+                        paint.color = Color.argb(200, 242, 101, 52)
+                        paint.strokeWidth = 4 * d
+                        paint.pathEffect = android.graphics.DashPathEffect(
+                            floatArrayOf(0.1f, 10 * d), 0f)
+                        canvas.drawPath(path, paint)
+                        paint.pathEffect = null
+                    }
+                }
             }
+            // Effects at the target point (window centre).
             when (cursor.phase) {
                 CursorPhase.CLICK, CursorPhase.POINT -> {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 3 * d
-                    paint.color = Color.argb(230, 242, 101, 52)
-                    canvas.drawCircle(cx, cy, 26 * d, paint)
-                    paint.color = Color.argb(110, 242, 101, 52)
-                    canvas.drawCircle(cx, cy, 38 * d, paint)
+                    paint.color = accent
+                    canvas.drawCircle(cx, cy, 24 * d, paint)
+                    paint.alpha = 110
+                    canvas.drawCircle(cx, cy, 36 * d, paint)
+                    paint.alpha = 255
+                    if (style == CursorStyle.HOODED_MONARCH) {
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.argb(255, 187, 247, 208)
+                        for (a in 0 until 8) {
+                            val ang = a * Math.PI / 4
+                            canvas.drawCircle(
+                                cx + (30 * d * kotlin.math.cos(ang)).toFloat(),
+                                cy + (30 * d * kotlin.math.sin(ang)).toFloat(),
+                                2.4f * d, paint)
+                        }
+                    }
                 }
                 CursorPhase.LONG_PRESS -> {
                     paint.style = Paint.Style.STROKE
@@ -445,20 +557,48 @@ class OverlayService : Service() {
                     canvas.drawArc(cx - 30 * d, cy - 30 * d, cx + 30 * d, cy + 30 * d,
                         -90f, 360f * cursor.progress.coerceIn(0f, 1f), false, paint)
                 }
-                CursorPhase.TYPING -> {
-                    paint.style = Paint.Style.FILL
-                    paint.color = Color.argb(230, 24, 20, 48)
-                    canvas.drawRoundRect(cx - 44 * d, cy - 58 * d, cx + 44 * d, cy - 30 * d,
-                        14 * d, 14 * d, paint)
-                    paint.color = Color.WHITE
-                    paint.textSize = 13 * d
-                    paint.textAlign = Paint.Align.CENTER
-                    canvas.drawText("Typing…", cx, cy - 39 * d, paint)
-                }
                 else -> Unit
             }
-            // Freefall-style companion: orange teardrop, white outline,
-            // soft glow, glossy highlight. Tip points at the target.
+            when (style) {
+                CursorStyle.TEARDROP -> drawTeardrop(canvas, cx, cy, d)
+                CursorStyle.DOT -> {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.argb(70, 50, 214, 232)
+                    canvas.drawCircle(cx, cy, 22 * d, paint)
+                    paint.color = accent
+                    canvas.drawCircle(cx, cy, 10 * d, paint)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3 * d
+                    paint.color = Color.WHITE
+                    canvas.drawCircle(cx, cy, 10 * d, paint)
+                }
+                else -> drawCompanion(canvas, cx, cy, d)
+            }
+            if (cursor.label.isNotBlank() && cursor.phase != CursorPhase.TYPING) {
+                paint.style = Paint.Style.FILL
+                paint.color = Color.argb(230, 24, 20, 48)
+                val text = cursor.label.take(28)
+                paint.textSize = 12 * d
+                val w = paint.measureText(text) + 20 * d
+                canvas.drawRoundRect(cx - w / 2, cy + 72 * d, cx + w / 2, cy + 98 * d,
+                    13 * d, 13 * d, paint)
+                paint.color = Color.WHITE
+                paint.textAlign = Paint.Align.CENTER
+                canvas.drawText(text, cx, cy + 90 * d, paint)
+            }
+        }
+
+        private fun drawTeardrop(canvas: Canvas, cx: Float, cy: Float, d: Float) {
+            if (cursor.phase == CursorPhase.TYPING) {
+                paint.style = Paint.Style.FILL
+                paint.color = Color.argb(230, 24, 20, 48)
+                canvas.drawRoundRect(cx - 44 * d, cy - 58 * d, cx + 44 * d, cy - 30 * d,
+                    14 * d, 14 * d, paint)
+                paint.color = Color.WHITE
+                paint.textSize = 13 * d
+                paint.textAlign = Paint.Align.CENTER
+                canvas.drawText("Typing…", cx, cy - 39 * d, paint)
+            }
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(70, 242, 101, 52)
             canvas.drawCircle(cx + 14 * d, cy + 18 * d, 30 * d, paint)
@@ -480,7 +620,6 @@ class OverlayService : Service() {
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(110, 255, 255, 255)
             canvas.drawOval(cx + 8 * d, cy + 16 * d, cx + 20 * d, cy + 30 * d, paint)
-            // State glyph inside the drop.
             paint.color = Color.WHITE
             paint.textSize = 15 * d
             paint.textAlign = Paint.Align.CENTER
@@ -491,18 +630,463 @@ class OverlayService : Service() {
                 else -> ""
             }
             if (glyph.isNotEmpty()) canvas.drawText(glyph, cx + 13 * d, cy + 38 * d, paint)
-            if (cursor.label.isNotBlank() && cursor.phase != CursorPhase.TYPING) {
-                paint.style = Paint.Style.FILL
-                paint.color = Color.argb(230, 24, 20, 48)
-                val text = cursor.label.take(28)
-                paint.textSize = 12 * d
-                val w = paint.measureText(text) + 20 * d
-                canvas.drawRoundRect(cx - w / 2, cy + 44 * d, cx + w / 2, cy + 70 * d,
-                    13 * d, 13 * d, paint)
-                paint.color = Color.WHITE
-                paint.textAlign = Paint.Align.CENTER
-                canvas.drawText(text, cx, cy + 62 * d, paint)
+        }
+
+        // ---- Original chibi companions (Robot / Web Hero / Hooded
+        // Monarch), drawn from paths only. No third-party artwork. ----
+
+        private data class Palette(
+            val primary: Int, val primaryDark: Int, val secondary: Int,
+            val accentColor: Int, val eye: Int, val limb: Int, val leg: Int
+        )
+
+        private fun palette(): Palette = when (style) {
+            CursorStyle.WEB_HERO -> Palette(
+                Color.rgb(220, 38, 38), Color.rgb(153, 27, 27),
+                Color.rgb(37, 99, 235), Color.rgb(239, 68, 68),
+                Color.WHITE, Color.rgb(220, 38, 38), Color.rgb(30, 64, 175))
+            CursorStyle.HOODED_MONARCH -> Palette(
+                Color.rgb(22, 101, 52), Color.rgb(20, 83, 45),
+                Color.rgb(156, 163, 175), Color.rgb(34, 197, 94),
+                Color.rgb(251, 146, 60), Color.rgb(22, 101, 52),
+                Color.rgb(55, 65, 81))
+            else -> Palette(
+                Color.rgb(215, 38, 61), Color.rgb(143, 18, 32),
+                Color.rgb(242, 179, 61), Color.rgb(255, 209, 102),
+                Color.rgb(125, 211, 252), Color.rgb(215, 38, 61),
+                Color.rgb(180, 30, 50))
+        }
+
+        private fun shape(canvas: Canvas, path: android.graphics.Path, fill: Int, d: Float) {
+            paint.style = Paint.Style.FILL
+            paint.color = fill
+            canvas.drawPath(path, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 4.5f * d
+            paint.strokeJoin = Paint.Join.ROUND
+            paint.color = Color.WHITE
+            canvas.drawPath(path, paint)
+            paint.strokeWidth = 1.4f * d
+            paint.color = Color.argb(90, 20, 16, 32)
+            canvas.drawPath(path, paint)
+        }
+
+        private fun limb(canvas: Canvas, x1: Float, y1: Float, x2: Float, y2: Float,
+                         color: Int, d: Float, width: Float = 12f) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = Color.WHITE
+            paint.strokeWidth = (width + 6) * d
+            canvas.drawLine(x1, y1, x2, y2, paint)
+            paint.color = color
+            paint.strokeWidth = width * d
+            canvas.drawLine(x1, y1, x2, y2, paint)
+        }
+
+        private fun hand(canvas: Canvas, x: Float, y: Float, r: Float, color: Int, d: Float) {
+            paint.style = Paint.Style.FILL
+            paint.color = color
+            canvas.drawCircle(x, y, r, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3.5f * d
+            paint.color = Color.WHITE
+            canvas.drawCircle(x, y, r, paint)
+        }
+
+        private fun drawCompanion(canvas: Canvas, cx: Float, cy: Float, d: Float) {
+            val pal = palette()
+            val time = System.currentTimeMillis()
+            val bob = if (pose == CompanionPose.IDLE || pose == CompanionPose.LISTENING)
+                (kotlin.math.sin(time / 320.0) * 2.5 * d).toFloat() else 0f
+            val shake = if (pose == CompanionPose.ERROR)
+                (kotlin.math.sin(time / 45.0) * 3.5 * d).toFloat() else 0f
+            val acting = pose == CompanionPose.WORKING ||
+                pose == CompanionPose.SCROLLING || pose == CompanionPose.CONFIRM
+            // Body sits up-left of the target; the pointing hand /
+            // palm / web-line reaches the target point (cx, cy).
+            val bx = (if (acting) cx - 54 * d else cx) + shake
+            val by = (if (acting) cy - 12 * d else cy - 4 * d) + bob
+            fun x(v: Float) = bx + v * d
+            fun y(v: Float) = by + v * d
+
+            val sitting = pose == CompanionPose.PAUSED ||
+                (style == CursorStyle.HOODED_MONARCH && pose == CompanionPose.THINKING)
+            val crouch = style == CursorStyle.WEB_HERO && pose == CompanionPose.THINKING
+            val tilt = when (pose) {
+                CompanionPose.WORKING, CompanionPose.SCROLLING -> -7f
+                CompanionPose.THINKING -> 6f
+                else -> 0f
             }
+            canvas.save()
+            canvas.rotate(tilt, bx, by)
+
+            // Cloak / cape behind the body.
+            if (style == CursorStyle.HOODED_MONARCH) {
+                val cape = android.graphics.Path().apply {
+                    moveTo(x(-30f), y(-58f))
+                    cubicTo(x(-52f), y(-20f), x(-48f), y(34f), x(-34f), y(56f))
+                    lineTo(x(34f), y(56f))
+                    cubicTo(x(48f), y(30f), x(50f), y(-24f), x(30f), y(-58f))
+                    cubicTo(x(12f), y(-72f), x(-14f), y(-72f), x(-30f), y(-58f))
+                    close()
+                }
+                shape(canvas, cape, pal.primaryDark, d)
+            }
+
+            // Legs / feet.
+            val hipY = if (sitting) 26f else 22f
+            val (lFoot, rFoot) = when {
+                sitting -> (-30f to 52f) to (30f to 52f)
+                crouch -> (-34f to 50f) to (34f to 50f)
+                pose == CompanionPose.SCROLLING -> (-26f to 38f) to (16f to 54f)
+                pose == CompanionPose.WORKING -> (-24f to 54f) to (22f to 50f)
+                else -> (-20f to 54f) to (20f to 54f)
+            }
+            limb(canvas, x(-11f), y(hipY), x(lFoot.first), y(lFoot.second), pal.leg, d, 13f)
+            limb(canvas, x(11f), y(hipY), x(rFoot.first), y(rFoot.second), pal.leg, d, 13f)
+            hand(canvas, x(lFoot.first), y(lFoot.second), 8 * d, pal.primaryDark, d)
+            hand(canvas, x(rFoot.first), y(rFoot.second), 8 * d, pal.primaryDark, d)
+
+            // Torso.
+            val torsoTop = if (sitting) -2f else -16f
+            val torso = android.graphics.Path().apply {
+                moveTo(x(-21f), y(torsoTop))
+                cubicTo(x(-24f), y(8f), x(-20f), y(26f), x(-13f), y(30f))
+                lineTo(x(13f), y(30f))
+                cubicTo(x(20f), y(26f), x(24f), y(8f), x(21f), y(torsoTop))
+                cubicTo(x(10f), y(torsoTop - 7f), x(-10f), y(torsoTop - 7f),
+                    x(-21f), y(torsoTop))
+                close()
+            }
+            shape(canvas, torso,
+                if (style == CursorStyle.WEB_HERO) pal.secondary else pal.primary, d)
+            when (style) {
+                CursorStyle.ROBOT -> {
+                    val chest = android.graphics.Path().apply {
+                        moveTo(x(-14f), y(-8f)); lineTo(x(14f), y(-8f))
+                        lineTo(x(10f), y(14f)); lineTo(x(-10f), y(14f)); close()
+                    }
+                    shape(canvas, chest, pal.secondary, d)
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.argb(90, 125, 211, 252)
+                    canvas.drawCircle(x(0f), y(3f), 11 * d, paint)
+                    paint.color = Color.rgb(186, 240, 253)
+                    canvas.drawCircle(x(0f), y(3f), 6 * d, paint)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 2 * d
+                    paint.color = Color.WHITE
+                    canvas.drawCircle(x(0f), y(3f), 6 * d, paint)
+                }
+                CursorStyle.WEB_HERO -> {
+                    val chest = android.graphics.Path().apply {
+                        moveTo(x(-16f), y(-12f)); lineTo(x(16f), y(-12f))
+                        lineTo(x(11f), y(12f)); lineTo(x(-11f), y(12f)); close()
+                    }
+                    shape(canvas, chest, pal.primary, d)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 1.4f * d
+                    paint.color = Color.argb(160, 90, 10, 10)
+                    for (i in -2..2) {
+                        canvas.drawLine(x(i * 7f), y(-11f), x(i * 5f), y(11f), paint)
+                    }
+                    canvas.drawArc(x(-15f), y(-8f), x(15f), y(10f), 15f, 150f, false, paint)
+                    canvas.drawArc(x(-13f), y(-2f), x(13f), y(14f), 15f, 150f, false, paint)
+                }
+                CursorStyle.HOODED_MONARCH -> {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.rgb(120, 83, 45)
+                    canvas.drawRoundRect(x(-18f), y(18f), x(18f), y(27f), 4 * d, 4 * d, paint)
+                    paint.color = Color.rgb(242, 179, 61)
+                    canvas.drawCircle(x(-15f), y(-9f), 5 * d, paint)
+                    canvas.drawCircle(x(15f), y(-9f), 5 * d, paint)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 2 * d
+                    paint.color = Color.rgb(242, 179, 61)
+                    canvas.drawLine(x(-15f), y(-9f), x(0f), y(2f), paint)
+                    canvas.drawLine(x(15f), y(-9f), x(0f), y(2f), paint)
+                }
+                else -> Unit
+            }
+
+            // Arms per pose. Working/scrolling/confirm: right hand
+            // reaches the target point.
+            val shoulderL = -19f to (torsoTop + 6f)
+            val shoulderR = 19f to (torsoTop + 6f)
+            val targetLocal = (54f to 12f) // (cx,cy) in body units when acting
+            val (lHand, rHand) = when (pose) {
+                CompanionPose.LISTENING -> (-36f to 16f) to (40f to -30f)
+                CompanionPose.THINKING -> (-34f to 18f) to (12f to -24f)
+                CompanionPose.WORKING, CompanionPose.SCROLLING ->
+                    (-38f to 8f) to targetLocal
+                CompanionPose.CONFIRM ->
+                    if (style == CursorStyle.HOODED_MONARCH)
+                        (-36f to -26f) to (38f to -26f)
+                    else (-36f to 16f) to targetLocal
+                CompanionPose.TYPING -> (-22f to 26f) to (22f to 26f)
+                CompanionPose.PAUSED -> (-30f to 38f) to (30f to 38f)
+                CompanionPose.ERROR -> (-38f to -28f) to (38f to -28f)
+                CompanionPose.DONE -> (-30f to 22f) to (40f to -34f)
+                CompanionPose.IDLE -> (-36f to 14f) to (36f to 14f)
+            }
+            val armColor = if (style == CursorStyle.WEB_HERO) pal.primary else pal.limb
+            limb(canvas, x(shoulderL.first), y(shoulderL.second),
+                x(lHand.first), y(lHand.second), armColor, d)
+            limb(canvas, x(shoulderR.first), y(shoulderR.second),
+                x(rHand.first), y(rHand.second), armColor, d)
+            val handColor = when (style) {
+                CursorStyle.HOODED_MONARCH -> Color.rgb(156, 163, 175)
+                CursorStyle.ROBOT -> pal.secondary
+                else -> pal.primary
+            }
+            hand(canvas, x(lHand.first), y(lHand.second), 9 * d, handColor, d)
+            // Right hand: palm-out / thumbs-up / pointing variants.
+            when {
+                pose == CompanionPose.CONFIRM &&
+                    style != CursorStyle.HOODED_MONARCH -> {
+                    hand(canvas, cx, cy, 15 * d, handColor, d)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3 * d
+                    paint.strokeCap = Paint.Cap.ROUND
+                    paint.color = handColor
+                    for (i in -1..1) {
+                        canvas.drawLine(cx + i * 8 * d, cy - 12 * d,
+                            cx + i * 10 * d, cy - 24 * d, paint)
+                    }
+                    paint.color = Color.argb(255, 245, 158, 11)
+                    paint.strokeWidth = 3.5f * d
+                    canvas.drawCircle(cx, cy, 30 * d, paint)
+                }
+                pose == CompanionPose.DONE -> {
+                    hand(canvas, x(rHand.first), y(rHand.second), 10 * d, handColor, d)
+                    limb(canvas, x(rHand.first), y(rHand.second - 6f),
+                        x(rHand.first), y(rHand.second - 22f), handColor, d, 8f)
+                }
+                pose == CompanionPose.WORKING -> {
+                    hand(canvas, x(rHand.first - 8f), y(rHand.second), 9 * d, handColor, d)
+                    limb(canvas, x(rHand.first - 4f), y(rHand.second), cx, cy,
+                        handColor, d, 7f)
+                }
+                else -> hand(canvas, x(rHand.first), y(rHand.second), 9 * d, handColor, d)
+            }
+
+            // Head.
+            val headCy = if (sitting) -30f else -44f
+            val headTilt = when (pose) {
+                CompanionPose.THINKING -> 9f
+                CompanionPose.PAUSED -> 5f
+                else -> 0f
+            }
+            canvas.save()
+            canvas.rotate(headTilt, x(0f), y(headCy))
+            when (style) {
+                CursorStyle.ROBOT -> {
+                    // Crest fin + ear discs.
+                    val fin = android.graphics.Path().apply {
+                        moveTo(x(-6f), y(headCy - 30f)); lineTo(x(8f), y(headCy - 34f))
+                        lineTo(x(12f), y(headCy - 18f)); lineTo(x(-2f), y(headCy - 16f)); close()
+                    }
+                    shape(canvas, fin, pal.secondary, d)
+                    hand(canvas, x(-30f), y(headCy + 2f), 8 * d, pal.secondary, d)
+                    hand(canvas, x(30f), y(headCy + 2f), 8 * d, pal.secondary, d)
+                    val helmet = android.graphics.Path().apply {
+                        moveTo(x(-29f), y(headCy + 16f))
+                        cubicTo(x(-31f), y(headCy - 22f), x(-16f), y(headCy - 31f),
+                            x(0f), y(headCy - 31f))
+                        cubicTo(x(16f), y(headCy - 31f), x(31f), y(headCy - 22f),
+                            x(29f), y(headCy + 16f))
+                        cubicTo(x(24f), y(headCy + 28f), x(-24f), y(headCy + 28f),
+                            x(-29f), y(headCy + 16f))
+                        close()
+                    }
+                    shape(canvas, helmet, pal.primary, d)
+                    val face = android.graphics.Path().apply {
+                        moveTo(x(-19f), y(headCy - 12f))
+                        cubicTo(x(-8f), y(headCy - 19f), x(8f), y(headCy - 19f),
+                            x(19f), y(headCy - 12f))
+                        cubicTo(x(20f), y(headCy + 8f), x(13f), y(headCy + 22f),
+                            x(0f), y(headCy + 23f))
+                        cubicTo(x(-13f), y(headCy + 22f), x(-20f), y(headCy + 8f),
+                            x(-19f), y(headCy - 12f))
+                        close()
+                    }
+                    shape(canvas, face, pal.secondary, d)
+                    // Glowing angled eyes.
+                    for (side in listOf(-1f, 1f)) {
+                        val eye = android.graphics.Path().apply {
+                            moveTo(x(side * 15f), y(headCy - 3f))
+                            lineTo(x(side * 4f), y(headCy + 1f))
+                            lineTo(x(side * 5f), y(headCy + 7f))
+                            lineTo(x(side * 14f), y(headCy + 4f))
+                            close()
+                        }
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.argb(90, 125, 211, 252)
+                        canvas.drawPath(eye, paint)
+                        paint.color = Color.rgb(224, 242, 254)
+                        canvas.drawPath(eye, paint)
+                    }
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 2 * d
+                    paint.color = Color.argb(170, 120, 72, 10)
+                    for (i in -1..1) {
+                        canvas.drawLine(x(i * 6f), y(headCy + 14f),
+                            x(i * 6f), y(headCy + 19f), paint)
+                    }
+                }
+                CursorStyle.WEB_HERO -> {
+                    val mask = android.graphics.Path().apply {
+                        moveTo(x(-28f), y(headCy + 14f))
+                        cubicTo(x(-30f), y(headCy - 24f), x(-15f), y(headCy - 32f),
+                            x(0f), y(headCy - 32f))
+                        cubicTo(x(15f), y(headCy - 32f), x(30f), y(headCy - 24f),
+                            x(28f), y(headCy + 14f))
+                        cubicTo(x(22f), y(headCy + 27f), x(-22f), y(headCy + 27f),
+                            x(-28f), y(headCy + 14f))
+                        close()
+                    }
+                    shape(canvas, mask, pal.primary, d)
+                    // Simplified web pattern (original line work).
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 1.4f * d
+                    paint.color = Color.argb(150, 100, 12, 12)
+                    for (i in -2..2) {
+                        canvas.drawLine(x(i * 11f), y(headCy - 27f),
+                            x(i * 9f), y(headCy + 22f), paint)
+                    }
+                    canvas.drawArc(x(-27f), y(headCy - 20f), x(27f), y(headCy + 8f),
+                        10f, 160f, false, paint)
+                    canvas.drawArc(x(-25f), y(headCy - 8f), x(25f), y(headCy + 18f),
+                        10f, 160f, false, paint)
+                    canvas.drawArc(x(-21f), y(headCy + 2f), x(21f), y(headCy + 24f),
+                        10f, 160f, false, paint)
+                    // Big white eyes, black outline.
+                    for (side in listOf(-1f, 1f)) {
+                        val eye = android.graphics.Path().apply {
+                            moveTo(x(side * 19f), y(headCy - 8f))
+                            cubicTo(x(side * 10f), y(headCy - 13f), x(side * 3f),
+                                y(headCy - 6f), x(side * 4f), y(headCy + 3f))
+                            cubicTo(x(side * 8f), y(headCy + 10f), x(side * 17f),
+                                y(headCy + 8f), x(side * 19f), y(headCy - 8f))
+                            close()
+                        }
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.WHITE
+                        canvas.drawPath(eye, paint)
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 3.5f * d
+                        paint.color = Color.rgb(17, 24, 39)
+                        canvas.drawPath(eye, paint)
+                    }
+                }
+                CursorStyle.HOODED_MONARCH -> {
+                    // Hood around a metal mask.
+                    val hood = android.graphics.Path().apply {
+                        moveTo(x(-34f), y(headCy + 24f))
+                        cubicTo(x(-38f), y(headCy - 26f), x(-18f), y(headCy - 40f),
+                            x(0f), y(headCy - 40f))
+                        cubicTo(x(18f), y(headCy - 40f), x(38f), y(headCy - 26f),
+                            x(34f), y(headCy + 24f))
+                        cubicTo(x(24f), y(headCy + 16f), x(-24f), y(headCy + 16f),
+                            x(-34f), y(headCy + 24f))
+                        close()
+                    }
+                    shape(canvas, hood, pal.primary, d)
+                    val mask = android.graphics.Path().apply {
+                        moveTo(x(-20f), y(headCy - 16f))
+                        cubicTo(x(-9f), y(headCy - 24f), x(9f), y(headCy - 24f),
+                            x(20f), y(headCy - 16f))
+                        cubicTo(x(21f), y(headCy + 6f), x(14f), y(headCy + 22f),
+                            x(0f), y(headCy + 24f))
+                        cubicTo(x(-14f), y(headCy + 22f), x(-21f), y(headCy + 6f),
+                            x(-20f), y(headCy - 16f))
+                        close()
+                    }
+                    shape(canvas, mask, Color.rgb(203, 213, 225), d)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 1.6f * d
+                    paint.color = Color.argb(140, 71, 85, 105)
+                    canvas.drawLine(x(0f), y(headCy - 20f), x(0f), y(headCy + 8f), paint)
+                    canvas.drawLine(x(-16f), y(headCy + 6f), x(-7f), y(headCy + 18f), paint)
+                    canvas.drawLine(x(16f), y(headCy + 6f), x(7f), y(headCy + 18f), paint)
+                    for (side in listOf(-1f, 1f)) {
+                        val eye = android.graphics.Path().apply {
+                            moveTo(x(side * 15f), y(headCy - 5f))
+                            lineTo(x(side * 4f), y(headCy - 1f))
+                            lineTo(x(side * 5f), y(headCy + 5f))
+                            lineTo(x(side * 14f), y(headCy + 2f))
+                            close()
+                        }
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.argb(100, 251, 146, 60)
+                        canvas.drawPath(eye, paint)
+                        paint.color = Color.rgb(255, 237, 213)
+                        canvas.drawPath(eye, paint)
+                    }
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 2 * d
+                    paint.color = Color.argb(190, 71, 85, 105)
+                    for (i in -1..1) {
+                        canvas.drawLine(x(i * 5f), y(headCy + 13f),
+                            x(i * 5f), y(headCy + 18f), paint)
+                    }
+                }
+                else -> Unit
+            }
+            // Glossy highlight.
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(70, 255, 255, 255)
+            canvas.drawOval(x(-22f), y(headCy - 26f), x(-8f), y(headCy - 12f), paint)
+            canvas.restore()
+
+            // Pose extras.
+            when (pose) {
+                CompanionPose.LISTENING -> {
+                    val ringBase = 34f + level.coerceIn(0f, 1f) * 22f +
+                        ((time / 90) % 3) * 4f
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3 * d
+                    for (i in 0..2) {
+                        paint.color = accent()
+                        paint.alpha = 200 - i * 55
+                        canvas.drawCircle(x(0f), y(headCy), (ringBase + i * 13f) * d, paint)
+                    }
+                    paint.alpha = 255
+                }
+                CompanionPose.TYPING -> {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.argb(235, 24, 20, 48)
+                    canvas.drawRoundRect(x(-34f), y(38f), x(34f), y(58f), 8 * d, 8 * d, paint)
+                    paint.color = Color.WHITE
+                    for (row in 0..1) for (col in 0..4) {
+                        canvas.drawCircle(
+                            x(-22f + col * 11f), y(45f + row * 8f), 2.4f * d, paint)
+                    }
+                }
+                CompanionPose.ERROR -> {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.rgb(244, 63, 94)
+                    canvas.drawCircle(x(42f), y(-72f), 14 * d, paint)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3 * d
+                    paint.color = Color.WHITE
+                    canvas.drawCircle(x(42f), y(-72f), 14 * d, paint)
+                    paint.style = Paint.Style.FILL
+                    paint.textSize = 18 * d
+                    paint.textAlign = Paint.Align.CENTER
+                    canvas.drawText("!", x(42f), y(-66f), paint)
+                }
+                CompanionPose.DONE -> {
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.rgb(34, 197, 94)
+                    canvas.drawCircle(x(-42f), y(-72f), 13 * d, paint)
+                    paint.color = Color.WHITE
+                    paint.textSize = 16 * d
+                    paint.textAlign = Paint.Align.CENTER
+                    canvas.drawText("✓", x(-42f), y(-66f), paint)
+                }
+                else -> Unit
+            }
+            canvas.restore()
         }
     }
 
@@ -544,13 +1128,31 @@ class OverlayService : Service() {
         if (intent?.action == ACTION_TEST) {
             DiagnosticsLog.log("Floating window test started")
             val (w, h) = resources.displayMetrics.let { it.widthPixels to it.heightPixels }
-            AgentState.update { it.copy(
-                doing = "Floating window test — pill + cursor",
-                cursor = com.nabin.stardive.shared.CursorState(
-                    w / 2, h / 2, CursorPhase.CLICK, "Test tap")) }
             scope.launch {
-                kotlinx.coroutines.delay(5000)
+                // Pose tour so the chosen companion style can be
+                // verified: Listening -> Thinking -> Working -> Done.
                 AgentState.update { it.copy(
+                    doing = "Floating window test — Listening",
+                    listening = true, sessionActive = true, lastError = "",
+                    status = "Listening…",
+                    cursor = com.nabin.stardive.shared.CursorState()) }
+                kotlinx.coroutines.delay(1300)
+                AgentState.update { it.copy(
+                    doing = "Thinking…", listening = false, running = true) }
+                kotlinx.coroutines.delay(1200)
+                AgentState.update { it.copy(
+                    doing = "Working — test tap",
+                    cursor = com.nabin.stardive.shared.CursorState(
+                        w / 2, h / 2, CursorPhase.CLICK, "Test tap",
+                        trail = com.nabin.stardive.shared.CursorLogic
+                            .trailPoints(w / 4, h / 3, w / 2, h / 2))) }
+                kotlinx.coroutines.delay(1500)
+                AgentState.update { it.copy(
+                    doing = "Done", running = false, status = "Done: test",
+                    cursor = com.nabin.stardive.shared.CursorState()) }
+                kotlinx.coroutines.delay(1200)
+                AgentState.update { it.copy(
+                    sessionActive = false, status = "Idle — tap Talk and say what to do.",
                     cursor = com.nabin.stardive.shared.CursorState()) }
                 if (!AgentState.state.value.sessionActive &&
                     !AgentState.state.value.running) stopSelf()

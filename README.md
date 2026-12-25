@@ -6,7 +6,7 @@
 
 **Tell your Android phone what to do, and watch it happen.**
 
-![Stardive for Android UI](ui-mockup-v1.3.png)
+![Stardive for Android UI](ui-mockup-v1.3.1.png)
 
 *UI proof board — labeled mockups from the actual layout/colors, not
 device screenshots. The UI is kept exactly like the original Stardive.*
@@ -67,6 +67,34 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
    Send/Post — that guard is enforced in code, not just the prompt.
 
 
+## What's new in v1.3.1 — companion cursor styles
+
+The agent cursor is now a chibi companion character (Settings →
+Voice → **Cursor style**, persisted):
+
+- **Robot** (default) — original red-and-gold armoured robot with
+  glowing eyes and chest light.
+- **Web Hero** — original red/blue masked hero; working pose shoots
+  a web-line trail to the target.
+- **Hooded Monarch** — original green hooded cloak + metal mask
+  with glowing orange eyes; green energy trail and click sparks.
+- **Teardrop** (Freefall-style) and **Dot** remain available.
+
+All three characters are drawn programmatically in the overlay
+(Canvas paths, sticker white outline, glossy shading) and pose per
+state: idle standing, listening palm-up with voice rings, thinking
+head-tilt/crouch/sitting, pointing/flying working pose with click
+ripple from the fingertip, leaning scroll with trail, two-hand
+typing, sitting paused, error shake with "!", thumbs-up done, and
+palm-out / fists risky-confirm. The state pill, fly-to-target
+animation, target highlight, non-touchable window and FLAG_SECURE
+(out of model screenshots) are unchanged. **Test floating window**
+now tours Listening → Thinking → Working → Done in the chosen style.
+
+These are original Stardive characters. They are not affiliated
+with or endorsed by Marvel or any other rights holder, and no
+third-party artwork, logos or emblems are included.
+
 ## What's new in v1.3.0 — Freefall parity
 
 Stardive now ports the feasible feature set of
@@ -80,12 +108,13 @@ macOS/Windows/Linux member of this family. Full mapping:
   **Demo mode** needs no key and no network.
 - **Modes:** Drive, Background, Dry-run (plan + highlight, click
   nothing), Guide (explain + point, never act).
-- **Visible agent cursor:** an orange companion cursor flies to each
-  target, shows click ripple, scroll/swipe trail, typing indicator
-  and long-press ring, with a highlight box on the target element.
-  The floating pill matches Freefall's state pill (● Listening /
-  Thinking / Working / Paused / Done, square Stop). Toggle in
-  Settings → Voice → Show agent cursor; verify anytime with
+- **Visible agent cursor:** a companion character (v1.3.1 styles
+  above; orange teardrop in v1.3.0) flies to each target, shows
+  click ripple, scroll/swipe trail, typing indicator and long-press
+  ring, with a highlight box on the target element. The floating
+  pill matches Freefall's state pill (● Listening / Thinking /
+  Working / Paused / Done, square Stop). Toggle in Settings →
+  Voice → Show agent cursor; verify anytime with
   **Test floating window**.
 - **Instant commands:** scroll ×4, next/previous, zoom, click,
   type …, open …, volume, flashlight, again — no model call.
@@ -130,6 +159,18 @@ you leave the app:
 4. Use Settings → Voice → **Test floating window** to verify pill +
    cursor for 5 seconds; Diagnostics logs the exact failure reason,
    and Doctor shows the last exit reason if HyperOS killed the app.
+
+**"Stardive Agent — Not working / This service is malfunctioning"**
+(toggle ON but service dead): Android marks a bound accessibility
+service malfunctioning when its process crashes or is killed — the
+toggle stays on, so re-allowing does nothing. Toggle **Stardive
+Agent off and back on** (Doctor → "Open Stardive Agent" deep-links
+to its exact page), then apply the HyperOS persistence steps above
+so it is not killed again. v1.3.1 hardens every service entry
+point, records the last crash + heartbeat for Doctor, distinguishes
+off / on-but-stopped / running in setup and Doctor, and waits for
+the service to rebind mid-command instead of failing. If it is
+greyed out, App info → ⋮ → **Allow restricted settings** first.
 
 ## Login (required)
 

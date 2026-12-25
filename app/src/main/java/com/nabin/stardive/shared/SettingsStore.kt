@@ -37,7 +37,8 @@ data class StardiveSettings(
     val appNotes: String = "",
     val brainServerEnabled: Boolean = false,
     val onboardingSeen: Boolean = false,
-    val showCursor: Boolean = true
+    val showCursor: Boolean = true,
+    val cursorStyle: String = CursorStyle.ROBOT.id
 ) {
     fun effectiveModel(): String =
         providerModel.trim().ifBlank { Providers.byId(provider).defaultModel }
@@ -123,7 +124,8 @@ class SettingsStore(context: Context) {
         appNotes = prefs.getString("app_notes", "")!!,
         brainServerEnabled = prefs.getBoolean("brain_server_enabled", false),
         onboardingSeen = prefs.getBoolean("onboarding_seen", false),
-        showCursor = prefs.getBoolean("show_cursor", true)
+        showCursor = prefs.getBoolean("show_cursor", true),
+        cursorStyle = CursorStyle.fromId(prefs.getString("cursor_style", CursorStyle.ROBOT.id)).id
     )
 
     fun save(settings: StardiveSettings) {
@@ -149,6 +151,7 @@ class SettingsStore(context: Context) {
             .putBoolean("brain_server_enabled", settings.brainServerEnabled)
             .putBoolean("onboarding_seen", settings.onboardingSeen)
             .putBoolean("show_cursor", settings.showCursor)
+            .putString("cursor_style", CursorStyle.fromId(settings.cursorStyle).id)
             .apply()
     }
 
