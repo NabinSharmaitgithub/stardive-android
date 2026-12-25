@@ -9,7 +9,9 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 
-class OpenRouterException(message: String, val statusCode: Int = 0) : Exception(message)
+class OpenRouterException(message: String, statusCode: Int = 0,
+    retryAfterSeconds: Long? = null) :
+    ProviderException(message, statusCode, retryAfterSeconds)
 
 /**
  * Minimal OpenRouter chat-completions client over HttpURLConnection.
@@ -113,7 +115,8 @@ object OpenRouterClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val body = readBody(conn, code)
-                throw OpenRouterException("OpenRouter $code: ${errorMessage(body)}", code)
+                throw OpenRouterException("OpenRouter $code: ${errorMessage(body)}", code,
+                    conn.getHeaderField("Retry-After")?.toLongOrNull())
             }
             val full = StringBuilder()
             val lineBuffer = StringBuilder()

@@ -11,7 +11,8 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 
-class ProviderException(message: String, val statusCode: Int = 0) : Exception(message)
+open class ProviderException(message: String, val statusCode: Int = 0,
+    val retryAfterSeconds: Long? = null) : Exception(message)
 
 /**
  * Thin HTTP adapters for every planner provider (Freefall "any model"):
@@ -226,7 +227,8 @@ object ProviderClient {
             if (code !in 200..299) {
                 val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)
                     ?.use { it.readText() }.orEmpty()
-                throw ProviderException("$label $code: ${errorMessage(err)}", code)
+                throw ProviderException("$label $code: ${errorMessage(err)}", code,
+                    conn.getHeaderField("Retry-After")?.toLongOrNull())
             }
             val full = StringBuilder()
             val lineBuffer = StringBuilder()

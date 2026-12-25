@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,6 +62,8 @@ import com.nabin.stardive.core.actionmodels.ProviderClient
 import com.nabin.stardive.shared.AgentMode
 import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
+import com.nabin.stardive.shared.FreeModels
+import com.nabin.stardive.shared.ProviderFailover
 import com.nabin.stardive.shared.Providers
 import com.nabin.stardive.shared.SessionLog
 import androidx.compose.ui.platform.LocalContext
@@ -91,6 +94,7 @@ fun SettingsView(
     onSettingsChange: (StardiveSettings) -> Unit,
     onClearDiagnostics: () -> Unit,
     onOpenPrivacy: () -> Unit,
+    onBrowseFreeModels: () -> Unit = {},
     onOpenUrl: (String) -> Unit,
     onDone: () -> Unit
 ) {
@@ -246,12 +250,46 @@ fun SettingsView(
                 // Models
                 SettingsSection(
                     header = "Models",
-                    footer = "Any model: pick a provider, set vendor:model or a custom base URL for Ollama/LM Studio/vLLM on your own computer. Demo needs no key."
+                    footer = "Always use free models is on by default: OpenRouter :free models, Gemini Flash free tier, NVIDIA free (rate-limited ~40/min), local models and Demo. Paid providers are blocked until you turn it off. Free tiers are rate-limited and providers may use free-tier traffic to improve their models. Keys are still yours (BYO)."
                 ) {
                     Column(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        var freeNotice by remember { mutableStateOf<String?>(null) }
+                        ToggleRow("Always use free models", settings.alwaysFreeModels) { on ->
+                            if (on) {
+                                val route = FreeModels.enforce(settings.provider,
+                                    settings.effectiveModelChain().firstOrNull()
+                                        ?: settings.effectiveModel(),
+                                    settings.effectiveBaseUrl()) {
+                                    store.hasProviderKey(it)
+                                }
+                                freeNotice = route.notice
+                                onSettingsChange(settings.copy(
+                                    alwaysFreeModels = true,
+                                    provider = route.provider,
+                                    providerModel = if (route.switched) route.model
+                                        else settings.providerModel))
+                            } else {
+                                freeNotice = null
+                                onSettingsChange(settings.copy(alwaysFreeModels = false))
+                            }
+                        }
+                        if (settings.alwaysFreeModels) {
+                            Text("Only free routes can run. Paid providers are " +
+                                "blocked in this picker and in the agent itself.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onBackground
+                                    .copy(alpha = 0.6f))
+                        }
+                        TextButton(onClick = onBrowseFreeModels) {
+                            Text("Browse free models")
+                        }
+                        freeNotice?.let {
+                            Text(it, color = Glass.accentBlue,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
                         var providerMenu by remember { mutableStateOf(false) }
                         Box {
                             Row(
@@ -268,10 +306,31 @@ fun SettingsView(
                             DropdownMenu(expanded = providerMenu,
                                 onDismissRequest = { providerMenu = false }) {
                                 Providers.ALL.forEach { spec ->
+                                    val allowed = !settings.alwaysFreeModels ||
+                                        FreeModels.providerCanBeFree(spec.id,
+                                            settings.effectiveBaseUrl())
                                     DropdownMenuItem(
-                                        text = { Text(spec.label) },
+                                        text = {
+                                            Text(spec.label + if (settings.alwaysFreeModels)
+                                                " — ${FreeModels.providerNote(spec.id)}" else "")
+                                        },
+                                        enabled = allowed,
                                         onClick = {
-                                            onSettingsChange(settings.copy(provider = spec.id))
+                                            val model = when {
+                                                !settings.alwaysFreeModels ->
+                                                    settings.providerModel
+                                                spec.id == "openrouter" &&
+                                                    !FreeModels.isFree("openrouter",
+                                                        settings.providerModel) ->
+                                                    FreeModels.OPENROUTER_FREE_VISION.first()
+                                                spec.id == "gemini" &&
+                                                    !FreeModels.isFree("gemini",
+                                                        settings.providerModel) ->
+                                                    FreeModels.GEMINI_FREE.first()
+                                                else -> settings.providerModel
+                                            }
+                                            onSettingsChange(settings.copy(
+                                                provider = spec.id, providerModel = model))
                                             providerMenu = false
                                         })
                                 }
@@ -293,6 +352,39 @@ fun SettingsView(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        if (settings.alwaysFreeModels &&
+                            settings.providerModel.isNotBlank() &&
+                            !FreeModels.isFree(settings.provider,
+                                settings.providerModel, settings.effectiveBaseUrl())) {
+                            Text(FreeModels.blockMessage(settings.provider,
+                                settings.providerModel),
+                                color = Glass.dangerRed,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (settings.alwaysFreeModels &&
+                            settings.provider == "openrouter") {
+                            Text("Free vision models (tap to use; any :free model works):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onBackground
+                                    .copy(alpha = 0.6f))
+                            FreeModels.OPENROUTER_FREE_VISION.forEach { m ->
+                                Text(m, color = Glass.accentBlue,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.clickable {
+                                        onSettingsChange(settings.copy(providerModel = m))
+                                    }.padding(vertical = 2.dp))
+                            }
+                        }
+                        if (settings.alwaysFreeModels &&
+                            settings.provider == "gemini") {
+                            FreeModels.GEMINI_FREE.forEach { m ->
+                                Text("$m (free tier)", color = Glass.accentBlue,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.clickable {
+                                        onSettingsChange(settings.copy(providerModel = m))
+                                    }.padding(vertical = 2.dp))
+                            }
+                        }
                         OutlinedTextField(
                             value = settings.customBaseUrl,
                             onValueChange = {
@@ -344,16 +436,20 @@ fun SettingsView(
                                 onValueChange = {
                                     onSettingsChange(settings.copy(deciderModel = it))
                                 },
-                                label = { Text("Decider model (blank = offline heuristic)") },
+                                label = { Text(if (settings.alwaysFreeModels)
+                                    "Decider model (free only; blank = offline heuristic)"
+                                    else "Decider model (blank = offline heuristic)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
+                    FallbackOrderEditor(settings, store, onSettingsChange)
                     ModelPickers(
                         settings = settings,
                         running = false,
-                        onSettingsChange = onSettingsChange
+                        onSettingsChange = onSettingsChange,
+                        onBrowseFreeModels = onBrowseFreeModels
                     )
                 }
 
@@ -607,6 +703,14 @@ fun SettingsView(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         val spec = Providers.byId(settings.provider)
+                        if (settings.alwaysFreeModels) {
+                            Text("Always use free models is on: only free routes " +
+                                "run. Free tiers are rate-limited, and providers " +
+                                "may use free-tier traffic (your command, screen " +
+                                "text, screenshot) to improve their models. Your " +
+                                "keys stay yours and are stored encrypted on this phone.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
                         Text(
                             when (spec.kind.name) {
                                 "DEMO" -> "Demo: nothing leaves your phone."
@@ -1083,6 +1187,77 @@ private fun ProviderKeyEditor(
 }
 
 
+/** Provider fallback order editor: providers with keys + local/Demo,
+ *  up/down reorder, persisted. Always-free filters paid out of the
+ *  effective order but keeps the saved order. */
+@Composable
+private fun FallbackOrderEditor(
+    settings: StardiveSettings,
+    store: SettingsStore,
+    onSettingsChange: (StardiveSettings) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()
+            .clickable { expanded = !expanded }
+            .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("Provider fallback order", modifier = Modifier.weight(1f),
+                fontWeight = FontWeight.Medium)
+            Icon(if (expanded) Icons.Filled.KeyboardArrowDown
+                else Icons.Filled.KeyboardArrowRight, contentDescription = null)
+        }
+        if (expanded) {
+            Text("If a provider hits its limit, Stardive switches to the " +
+                "next one here automatically and retries. Only providers " +
+                "with a saved key (plus local/Demo) can be used." +
+                if (settings.alwaysFreeModels)
+                    " Paid providers are filtered out while Always use " +
+                        "free models is on; your saved order is kept."
+                else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+            val order = ProviderFailover.parseOrder(settings.fallbackOrder)
+            val editable = ProviderFailover.editableProviders {
+                store.hasProviderKey(it)
+            }
+            order.filter { it in editable }.forEachIndexed { index, id ->
+                val spec = Providers.byId(id)
+                val blocked = settings.alwaysFreeModels &&
+                    !FreeModels.providerCanBeFree(id, settings.effectiveBaseUrl())
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text("${index + 1}. ${spec.label}" +
+                        if (blocked) " (paid — filtered out)" else "",
+                        modifier = Modifier.weight(1f),
+                        color = if (blocked)
+                            MaterialTheme.colorScheme.onBackground.copy(alpha = 0.45f)
+                        else MaterialTheme.colorScheme.onBackground)
+                    IconButton(onClick = {
+                        onSettingsChange(settings.copy(fallbackOrder =
+                            ProviderFailover.serialize(
+                                ProviderFailover.move(order, id, -1))))
+                    }) {
+                        Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move up")
+                    }
+                    IconButton(onClick = {
+                        onSettingsChange(settings.copy(fallbackOrder =
+                            ProviderFailover.serialize(
+                                ProviderFailover.move(order, id, 1))))
+                    }) {
+                        Icon(Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "Move down")
+                    }
+                }
+            }
+            TextButton(onClick = {
+                onSettingsChange(settings.copy(fallbackOrder =
+                    ProviderFailover.serialize(ProviderFailover.DEFAULT_ORDER)))
+            }) { Text("Reset to recommended") }
+        }
+    }
+}
+
 @Composable
 private fun DoctorSection(
     settings: StardiveSettings, store: SettingsStore, setup: SetupStatus
@@ -1160,6 +1335,25 @@ private fun DoctorSection(
         row("Provider: ${spec.label}, model ${settings.effectiveModel()}",
             !spec.needsKey || store.hasProviderKey(spec.id),
             "add the ${spec.label} key above")
+        val cooldowns = store.activeCooldowns()
+        if (cooldowns.isEmpty()) {
+            row("Provider limits: none in cooldown", true, "")
+        } else {
+            cooldowns.forEach { (id, until) ->
+                row("${Providers.byId(id).label} limit cooldown until " +
+                    java.text.DateFormat.getTimeInstance(
+                        java.text.DateFormat.SHORT)
+                        .format(java.util.Date(until)),
+                    false, "failover will use the next provider meanwhile")
+            }
+        }
+        Text("Fallback order: " + ProviderFailover.candidates(
+            settings.fallbackOrder, settings.alwaysFreeModels, "",
+            { store.hasProviderKey(it) }, { store.cooldownUntil(it) },
+            System.currentTimeMillis(), settings.effectiveBaseUrl())
+            .joinToString(" → ") { Providers.byId(it).label }
+            .ifBlank { "none available" },
+            style = MaterialTheme.typography.bodySmall)
         row("Soniox key (optional)", store.hasSonioxKey(),
             "without it, Automatic uses Android Speech")
         Text(

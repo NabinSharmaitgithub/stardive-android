@@ -68,6 +68,63 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.4 — always use free models
+
+**Settings → Models → Always use free models** is **on by default**.
+While it is on, only free routes can run:
+
+- **OpenRouter** models ending in `:free` (curated free vision list in
+  Settings, e.g. `nvidia/nemotron-3.5-super-vl:free`,
+  `google/gemma-4-31b-it:free`; any `:free` model works)
+- **Google Gemini** free tier (`gemini-2.5-flash-lite` ~500/day
+  first; newest Flash only ~20/day, labelled very limited)
+- **NVIDIA** NIM free endpoints (rate-limited ~40 req/min, no
+  published daily cap; not credits — that system ended in 2025).
+  Default/vision pick `nvidia/nemotron-3.5-super-vl-120b-a12b`.
+  Trial/prototyping terms; NVIDIA may record prompts/answers.
+- **Ollama / LM Studio / vLLM** on your own computer, and **Demo**
+
+Paid-only providers (OpenAI, Anthropic, paid OpenRouter models) are
+blocked in the picker, and the agent itself refuses a paid model
+before any network call. If your saved selection is paid, Stardive
+auto-switches to the best free route for the keys you have saved
+(NVIDIA ~40/min → Gemini Flash-Lite ~500/day → OpenRouter
+`:free` 50/day → local → Demo) and tells you.
+The fast decider model is free-only too. Turn the toggle off to use
+paid models again.
+
+**Browse free models** (Settings → Models, or the Actions model
+picker) lists **all** free models organised **by provider** —
+filter chips All / OpenRouter / NVIDIA / Gemini / Local / Demo,
+grouped sections with counts, and OpenRouter models sub-grouped by
+vendor (Meta, Google, Qwen, DeepSeek, …) with vendor chips, search,
+and All / Vision / Text filters. The OpenRouter list is fetched live
+from the public `https://openrouter.ai/api/v1/models` API (no key
+needed to browse; zero-priced and `:free` models only, vision first),
+cached for offline use, with a Refresh button and last-updated time.
+Tap any model to select that provider + model.
+
+**Automatic provider failover:** if a provider hits its limit
+(HTTP 429 / quota-style 402/403), Stardive cools that provider down
+(Retry-After honoured, default 60s, daily quota longer), switches to
+the next provider you have a key for, retries the step, and keeps
+going — the pill shows "Limit reached — switched to X" and the
+session log records the switch. It never switches to a provider
+without a saved key (local/Demo excepted); if everything is limited
+it says so with the earliest retry time. Doctor shows limit/cooldown
+state. **Settings → Models → Provider fallback order** lets you
+reorder providers (up/down, persisted, Reset to recommended);
+default NVIDIA → Gemini → OpenRouter → local → Demo, and Always-free
+filters paid providers out of the effective order while keeping your
+saved order.
+
+Free tiers are rate-limited (OpenRouter `:free`: 50 requests/day,
+1,000/day if you ever bought $10+ credits; failed attempts count),
+and providers may use free-tier
+traffic — your command, screen text and screenshot — to improve
+their models. Keys are still bring-your-own and stored encrypted on
+your phone; nothing is billed by Stardive itself.
+
 ## What's new in v1.3.3 — cursor-size character
 
 The companion character is now cursor-scale by default instead of
@@ -82,10 +139,10 @@ unchanged.
 (NVIDIA NIM, OpenAI-compatible at
 `https://integrate.api.nvidia.com/v1`). Paste your `nvapi-` key in
 Settings → API Keys → NVIDIA (stored in the Android Keystore, Test
-Connection included). Default model is the vision-capable
-`meta/llama-3.2-90b-vision-instruct` (screenshot sent as an
-`image_url` data URI); the model field is editable, e.g.
-`nvidia:nvidia/llama-3.1-nemotron-70b-instruct` via vendor:model.
+Connection included). Default model since v1.3.4 is the
+vision-capable `nvidia/nemotron-3.5-super-vl-120b-a12b`
+(screenshot sent as an `image_url` data URI); the model field is
+editable via vendor:model.
 
 > **Personal cursor sticker pack (v1.3.2):** if `app/src/main/assets/cursors/`
 > contains pose PNGs (generated locally by `scripts/make-cursor-assets.py`

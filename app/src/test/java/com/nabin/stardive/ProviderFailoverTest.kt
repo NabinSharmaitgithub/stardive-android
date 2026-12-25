@@ -1,0 +1,67 @@
+package com.nabin.stardive
+
+import com.nabin.stardive.shared.ProviderFailover
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProviderFailoverTest {
+    @Test fun limitDetection() {
+        assertTrue(ProviderFailover.isLimitError(429, "slow down"))
+        assertTrue(ProviderFailover.isLimitError(402, "insufficient credits"))
+        assertTrue(ProviderFailover.isLimitError(403, "quota exceeded"))
+        assertFalse(ProviderFailover.isLimitError(403, "forbidden"))
+        assertFalse(ProviderFailover.isLimitError(401, "bad key"))
+        assertFalse(ProviderFailover.isLimitError(500, "server error"))
+    }
+
+    @Test fun cooldownLogic() {
+        assertEquals(120_000L, ProviderFailover.cooldownMs(429, "x", 120))
+        assertEquals(60_000L, ProviderFailover.cooldownMs(429, "rate limit", null))
+        assertEquals(4 * 60 * 60 * 1000L,
+            ProviderFailover.cooldownMs(429, "50 requests per day", null))
+    }
+
+    @Test fun orderPersistenceAndMove() {
+        val order = ProviderFailover.parseOrder("gemini,nvidia,bogus,gemini")
+        assertEquals(listOf("gemini", "nvidia"), order.take(2))
+        assertEquals(order.size, order.distinct().size)
+        val moved = ProviderFailover.move(order, "nvidia", -1)
+        assertEquals("nvidia", moved.first())
+        assertEquals(moved, ProviderFailover.parseOrder(
+            ProviderFailover.serialize(moved)))
+        // Move at edge is a no-op.
+        assertEquals(moved, ProviderFailover.move(moved, "nvidia", -1))
+    }
+
+    @Test fun candidatesFreeFilteringAndKeys() {
+        val now = 1_000_000L
+        // Always-free: paid filtered, keyless excluded, cooldown excluded,
+        // current excluded; order NVIDIA > Gemini > OpenRouter > local > Demo.
+        val c = ProviderFailover.candidates(
+            savedOrderCsv = "", alwaysFree = true, currentProvider = "nvidia",
+            hasKey = { it in setOf("nvidia", "gemini", "openai") },
+            cooldownUntil = { if (it == "gemini") now + 60_000 else 0L },
+            nowMs = now)
+        assertEquals(listOf("ollama", "lmstudio", "vllm", "demo"), c)
+        val c2 = ProviderFailover.candidates(
+            "", true, "nvidia",
+            hasKey = { it in setOf("nvidia", "gemini", "openrouter", "openai") },
+            cooldownUntil = { 0L }, nowMs = now)
+        assertEquals(listOf("gemini", "openrouter", "ollama", "lmstudio",
+            "vllm", "demo"), c2)
+        // Free OFF: paid providers with keys join in saved order.
+        val c3 = ProviderFailover.candidates(
+            "", false, "nvidia",
+            hasKey = { it in setOf("nvidia", "openai", "anthropic") },
+            cooldownUntil = { 0L }, nowMs = now)
+        assertEquals(listOf("openai", "anthropic", "ollama", "lmstudio",
+            "vllm", "custom", "demo"), c3)
+        // Custom order honoured.
+        val c4 = ProviderFailover.candidates(
+            "openrouter,gemini,nvidia", true, "nvidia",
+            hasKey = { true }, cooldownUntil = { 0L }, nowMs = now)
+        assertEquals(listOf("openrouter", "gemini"), c4.take(2))
+    }
+}

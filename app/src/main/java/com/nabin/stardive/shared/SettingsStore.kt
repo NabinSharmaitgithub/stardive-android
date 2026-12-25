@@ -39,10 +39,20 @@ data class StardiveSettings(
     val onboardingSeen: Boolean = false,
     val showCursor: Boolean = true,
     val cursorStyle: String = CursorStyle.ROBOT.id,
-    val cursorSize: String = CursorSize.SMALL.id
+    val cursorSize: String = CursorSize.SMALL.id,
+    val alwaysFreeModels: Boolean = true,
+    val fallbackOrder: String = ""
 ) {
     fun effectiveModel(): String =
         providerModel.trim().ifBlank { Providers.byId(provider).defaultModel }
+    /** Model chain honouring Always use free models (OpenRouter). */
+    fun effectiveModelChain(): List<String> =
+        if (alwaysFreeModels && provider == "openrouter") {
+            val chosen = providerModel.trim()
+            if (FreeModels.isFree("openrouter", chosen)) listOf(chosen)
+            else FreeModels.OPENROUTER_FREE_VISION.take(3)
+        } else if (provider == "openrouter") modelChain()
+        else listOf(effectiveModel())
     fun effectiveBaseUrl(): String =
         if (provider == "custom") customBaseUrl.trim().trimEnd('/')
         else customBaseUrl.trim().ifBlank { Providers.byId(provider).defaultBaseUrl }.trimEnd('/')
@@ -127,7 +137,9 @@ class SettingsStore(context: Context) {
         onboardingSeen = prefs.getBoolean("onboarding_seen", false),
         showCursor = prefs.getBoolean("show_cursor", true),
         cursorStyle = CursorStyle.fromId(prefs.getString("cursor_style", CursorStyle.ROBOT.id)).id,
-        cursorSize = CursorSize.fromId(prefs.getString("cursor_size", CursorSize.SMALL.id)).id
+        cursorSize = CursorSize.fromId(prefs.getString("cursor_size", CursorSize.SMALL.id)).id,
+        alwaysFreeModels = prefs.getBoolean("always_free_models", true),
+        fallbackOrder = prefs.getString("fallback_order", "")!!
     )
 
     fun save(settings: StardiveSettings) {
@@ -155,6 +167,8 @@ class SettingsStore(context: Context) {
             .putBoolean("show_cursor", settings.showCursor)
             .putString("cursor_style", CursorStyle.fromId(settings.cursorStyle).id)
             .putString("cursor_size", CursorSize.fromId(settings.cursorSize).id)
+            .putBoolean("always_free_models", settings.alwaysFreeModels)
+            .putString("fallback_order", settings.fallbackOrder)
             .apply()
     }
 
@@ -175,6 +189,17 @@ class SettingsStore(context: Context) {
     fun providerKey(provider: String): String? =
         if (provider == "openrouter") apiKey() else secret(slotFor(provider))
     fun clearProviderKey(provider: String) = saveProviderKey(provider, "")
+
+    // Provider limit cooldowns (failover): provider -> epoch ms.
+    fun cooldownUntil(provider: String): Long =
+        prefs.getLong("cooldown_$provider", 0L)
+    fun setCooldown(provider: String, untilMs: Long) {
+        prefs.edit().putLong("cooldown_$provider", untilMs).apply()
+    }
+    fun activeCooldowns(nowMs: Long = System.currentTimeMillis()):
+            List<Pair<String, Long>> =
+        Providers.ALL.map { it.id to cooldownUntil(it.id) }
+            .filter { it.second > nowMs }
 
     fun brainToken(): String {
         secret(BRAIN_SECRET)?.takeIf { it.isNotBlank() }?.let { return it }

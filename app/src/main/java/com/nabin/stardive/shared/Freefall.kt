@@ -47,7 +47,7 @@ object Providers {
             "gemini-2.5-flash", true, ProviderSpec.Kind.GEMINI,
             "https://aistudio.google.com/apikey", "Ge"),
         ProviderSpec("nvidia", "NVIDIA", "https://integrate.api.nvidia.com/v1",
-            "meta/llama-3.2-90b-vision-instruct", true, ProviderSpec.Kind.OPENAI_COMPAT,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b", true, ProviderSpec.Kind.OPENAI_COMPAT,
             "https://build.nvidia.com", "NV"),
         ProviderSpec("ollama", "Ollama (local/LAN)", "http://127.0.0.1:11434/v1",
             "llama3.1", false, ProviderSpec.Kind.OPENAI_COMPAT,

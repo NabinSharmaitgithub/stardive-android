@@ -14,6 +14,9 @@ import com.nabin.stardive.shared.AppNotes
 import com.nabin.stardive.shared.DeciderHeuristic
 import com.nabin.stardive.shared.DemoScript
 import com.nabin.stardive.shared.ExcludeList
+import com.nabin.stardive.shared.FreeModels
+import com.nabin.stardive.shared.ProviderFailover
+import com.nabin.stardive.core.actionmodels.ProviderException
 import com.nabin.stardive.shared.HighlightRect
 import com.nabin.stardive.shared.Providers
 import com.nabin.stardive.shared.Risk
@@ -158,10 +161,28 @@ object AgentController {
 
     private suspend fun runAgentLoop(context: Context, goal: String) {
         val store = SettingsStore(context)
-        val settings = store.load()
-        val spec = Providers.byId(settings.provider)
+        var settings = store.load()
+        // Always use free models: auto-switch a paid selection to the
+        // best free route before anything else (and persist + tell user).
+        if (settings.alwaysFreeModels) {
+            val route = FreeModels.enforce(settings.provider,
+                settings.effectiveModelChain().firstOrNull()
+                    ?: settings.effectiveModel(),
+                settings.effectiveBaseUrl()) { store.hasProviderKey(it) }
+            if (route.switched) {
+                settings = settings.copy(provider = route.provider,
+                    providerModel = route.model)
+                store.save(settings)
+                route.notice?.let {
+                    DiagnosticsLog.log(it)
+                    SessionLog.record("info", it)
+                    AgentState.update { st -> st.copy(status = it) }
+                }
+            }
+        }
+        var spec = Providers.byId(settings.provider)
         val isDemo = spec.kind == com.nabin.stardive.shared.ProviderSpec.Kind.DEMO
-        val apiKey = store.providerKey(settings.provider)
+        var apiKey = store.providerKey(settings.provider)
         val service = StardiveAccessibilityService.instance
         val mode = AgentMode.fromId(settings.agentMode)
         SessionLog.record("info", "Command: $goal [${spec.label}, ${mode.label}]")
@@ -193,13 +214,23 @@ object AgentController {
         com.nabin.stardive.shared.Providers.baseUrlError(settings.effectiveBaseUrl())
             ?.takeIf { spec.kind != com.nabin.stardive.shared.ProviderSpec.Kind.DEMO }
             ?.let { failEarly(it); return }
-        // OpenRouter keeps its Automatic/preset chain; other providers
-        // use the single configured model.
-        val models = if (settings.provider == "openrouter") settings.modelChain()
-            else listOf(settings.effectiveModel())
+        // OpenRouter keeps its Automatic/preset chain (free chain when
+        // Always use free models is on); others use the single model.
+        var models = settings.effectiveModelChain()
         if (models.isEmpty() || models.all { it.isBlank() }) {
             failEarly("No model selected — set a model in Settings → Models.")
             return
+        }
+        // Hard guard: never make a paid network call while the toggle
+        // is on, even if settings were edited around the picker.
+        if (settings.alwaysFreeModels) {
+            val paid = models.firstOrNull {
+                !FreeModels.isFree(settings.provider, it, settings.effectiveBaseUrl())
+            }
+            if (paid != null) {
+                failEarly(FreeModels.blockMessage(settings.provider, paid))
+                return
+            }
         }
         if (isDemo) {
             OverlayService.start(context)
@@ -306,6 +337,10 @@ object AgentController {
                 var actionsThisRound = 0
                 var lastError: Exception? = null
                 var roundOutcome = Outcome.CONTINUE
+                var allLimitedMessage: String? = null
+                val triedProviders = mutableSetOf(settings.provider)
+                routeLoop@ while (true) {
+                var limitError: ProviderException? = null
 
                 for ((modelIndex, model) in models.withIndex()) {
                     try {
@@ -354,6 +389,10 @@ object AgentController {
                         throw e
                     } catch (e: Exception) {
                         lastError = e
+                        if (e is ProviderException && actionsThisRound == 0 &&
+                            ProviderFailover.isLimitError(e.statusCode, e.message)) {
+                            limitError = e
+                        }
                         DiagnosticsLog.log(
                             "Model $model failed: ${e.message}", isError = actionsThisRound == 0
                         )
@@ -363,6 +402,68 @@ object AgentController {
                     }
                 }
 
+                val limit = limitError
+                if (limit == null || lastError == null || actionsThisRound > 0) break@routeLoop
+                // Provider limit hit: cooldown, fail over, retry step.
+                val now = System.currentTimeMillis()
+                val cooldown = ProviderFailover.cooldownMs(
+                    limit.statusCode, limit.message, limit.retryAfterSeconds)
+                store.setCooldown(settings.provider, now + cooldown)
+                SessionLog.record("info",
+                    "Limit reached on ${spec.label} (${limit.statusCode}); " +
+                        "cooldown ${cooldown / 1000}s")
+                val next = ProviderFailover.candidates(
+                    settings.fallbackOrder, settings.alwaysFreeModels,
+                    settings.provider, { store.hasProviderKey(it) },
+                    { store.cooldownUntil(it) }, now,
+                    settings.effectiveBaseUrl())
+                    .firstOrNull { it !in triedProviders }
+                if (next == null) {
+                    val earliest = store.activeCooldowns(now)
+                        .minByOrNull { it.second }?.second
+                    allLimitedMessage = "All providers are at their limit." +
+                        if (earliest != null) " Earliest retry " +
+                            java.text.DateFormat.getTimeInstance(
+                                java.text.DateFormat.SHORT)
+                                .format(java.util.Date(earliest)) + "."
+                        else " Add another provider key in Settings."
+                    break@routeLoop
+                }
+                triedProviders += next
+                val nextModel = ProviderFailover.defaultModelFor(next)
+                val switchMsg = "Limit reached — switched to " +
+                    "${Providers.byId(next).label}"
+                AgentState.update {
+                    it.copy(doing = switchMsg, status = switchMsg)
+                }
+                DiagnosticsLog.log(switchMsg)
+                SessionLog.record("info", "$switchMsg ($nextModel)")
+                settings = settings.copy(provider = next, providerModel = nextModel)
+                store.save(settings)
+                spec = Providers.byId(next)
+                apiKey = store.providerKey(next)
+                models = settings.effectiveModelChain()
+                lastError = null
+                if (next == "demo") {
+                    for (line in DemoScript.linesFor(goal)) {
+                        val action = ActionParser.parseLine(line) ?: continue
+                        actionsThisRound++
+                        val result = execute(context, action, elements, goal)
+                        if (result == Outcome.DONE || result == Outcome.FAILED) {
+                            roundOutcome = result
+                            finalMessage = "Demo finished (all providers limited)"
+                            break
+                        }
+                    }
+                    break@routeLoop
+                }
+                } // routeLoop
+
+                if (allLimitedMessage != null && actionsThisRound == 0) {
+                    outcome = Outcome.FAILED
+                    finalMessage = allLimitedMessage!!
+                    break
+                }
                 if (lastError != null && actionsThisRound == 0) {
                     outcome = Outcome.FAILED
                     finalMessage = "Model request failed: ${lastError.message}"
@@ -482,7 +583,10 @@ object AgentController {
             val spec = Providers.byId(settings.provider)
             val verdict = runCatching {
                 if (settings.deciderModel.isNotBlank() &&
-                    spec.kind != com.nabin.stardive.shared.ProviderSpec.Kind.DEMO) {
+                    spec.kind != com.nabin.stardive.shared.ProviderSpec.Kind.DEMO &&
+                    (!settings.alwaysFreeModels || FreeModels.isFree(
+                        settings.provider, settings.deciderModel,
+                        settings.effectiveBaseUrl()))) {
                     ProviderClient.decide(spec, settings.effectiveBaseUrl(),
                         SettingsStore(context).providerKey(settings.provider),
                         settings.deciderModel,

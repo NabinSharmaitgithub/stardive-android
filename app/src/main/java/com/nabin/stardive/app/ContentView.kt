@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nabin.stardive.shared.AgentUiState
+import com.nabin.stardive.shared.FreeModels
 import com.nabin.stardive.shared.StardiveSettings
 import com.nabin.stardive.shared.AccessibilityHealthLogic
 import com.nabin.stardive.shared.AccessibilityHealthState
@@ -95,6 +96,7 @@ fun ContentView(
     setupActions: SetupActions,
     onSettingsChange: (StardiveSettings) -> Unit,
     onOpenSettings: () -> Unit,
+    onBrowseFreeModels: () -> Unit = {},
     onTalkToggle: () -> Unit,
     onRunText: (String) -> Unit
 ) {
@@ -206,7 +208,8 @@ fun ContentView(
                 ModelPickers(
                     settings = settings,
                     running = busy,
-                    onSettingsChange = onSettingsChange
+                    onSettingsChange = onSettingsChange,
+                    onBrowseFreeModels = onBrowseFreeModels
                 )
 
                 state.utterances.forEach { text ->
@@ -459,13 +462,17 @@ private fun SetupRow(
 fun ModelPickers(
     settings: StardiveSettings,
     running: Boolean,
-    onSettingsChange: (StardiveSettings) -> Unit
+    onSettingsChange: (StardiveSettings) -> Unit,
+    onBrowseFreeModels: () -> Unit = {}
 ) {
     val dark = isSystemInDarkTheme()
     var showingActions by remember { mutableStateOf(false) }
     var voiceMenuOpen by remember { mutableStateOf(false) }
 
-    val actionTitle = if (settings.provider != "openrouter") {
+    val actionTitle = if (settings.alwaysFreeModels &&
+        settings.provider == "openrouter") {
+        "Free: ${settings.effectiveModelChain().firstOrNull() ?: ""}"
+    } else if (settings.provider != "openrouter") {
         "${com.nabin.stardive.shared.Providers.byId(settings.provider).label}: ${settings.effectiveModel()}"
     } else when (settings.modelMode) {
         StardiveSettings.MODE_AUTOMATIC -> "Automatic"
@@ -598,6 +605,10 @@ fun ModelPickers(
     if (showingActions) {
         ActionsPickerDialog(
             settings = settings,
+            onBrowseFreeModels = {
+                showingActions = false
+                onBrowseFreeModels()
+            },
             onDismiss = { showingActions = false },
             onPick = { updated ->
                 onSettingsChange(updated)
@@ -610,6 +621,7 @@ fun ModelPickers(
 @Composable
 private fun ActionsPickerDialog(
     settings: StardiveSettings,
+    onBrowseFreeModels: () -> Unit = {},
     onDismiss: () -> Unit,
     onPick: (StardiveSettings) -> Unit
 ) {
@@ -619,11 +631,28 @@ private fun ActionsPickerDialog(
         title = { Text("Actions model") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onBrowseFreeModels) {
+                    Text("Browse free models")
+                }
+                if (settings.alwaysFreeModels) {
+                    Text("Always use free models is on — only :free models " +
+                        "can run. Turn it off in Settings → Models for paid models.",
+                        style = MaterialTheme.typography.bodySmall)
+                    FreeModels.OPENROUTER_FREE_VISION.forEach { id ->
+                        PickerRow(title = id, subtitle = "Free vision model",
+                            selected = settings.providerModel == id) {
+                            onPick(settings.copy(provider = "openrouter",
+                                providerModel = id))
+                        }
+                    }
+                }
+                if (!settings.alwaysFreeModels)
                 PickerRow(
                     title = "Automatic",
                     subtitle = "DeepSeek V4.1 Flash, then GPT-6.1 Terra if it fails",
                     selected = settings.modelMode == StardiveSettings.MODE_AUTOMATIC
                 ) { onPick(settings.copy(modelMode = StardiveSettings.MODE_AUTOMATIC)) }
+                if (!settings.alwaysFreeModels)
                 StardiveSettings.PRESET_MODELS.forEach { id ->
                     PickerRow(
                         title = StardiveSettings.presetName(id),
@@ -632,6 +661,7 @@ private fun ActionsPickerDialog(
                     ) { onPick(settings.copy(modelMode = id)) }
                 }
                 Spacer(Modifier.height(6.dp))
+                if (!settings.alwaysFreeModels) {
                 OutlinedTextField(
                     value = customDraft,
                     onValueChange = { customDraft = it },
@@ -650,6 +680,7 @@ private fun ActionsPickerDialog(
                     },
                     enabled = customDraft.isNotBlank()
                 ) { Text("Use custom model") }
+                }
             }
         },
         confirmButton = {

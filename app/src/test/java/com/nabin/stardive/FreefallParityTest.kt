@@ -37,7 +37,7 @@ class FreefallParityTest {
         val spec = Providers.byId("nvidia")
         assertEquals("NVIDIA", spec.label)
         assertEquals("https://integrate.api.nvidia.com/v1", spec.defaultBaseUrl)
-        assertEquals("meta/llama-3.2-90b-vision-instruct", spec.defaultModel)
+        assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b", spec.defaultModel)
         assertTrue(spec.needsKey)
         assertEquals(com.nabin.stardive.shared.ProviderSpec.Kind.OPENAI_COMPAT, spec.kind)
         assertEquals(null, Providers.baseUrlError(spec.defaultBaseUrl))

@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nabin.stardive.app.AccessibilityDisclosureDialog
 import com.nabin.stardive.app.ContentView
+import com.nabin.stardive.app.FreeModelsView
 import com.nabin.stardive.app.PrivacyView
 import com.nabin.stardive.app.LoginView
 import com.nabin.stardive.app.SettingsView
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
                 var showingSettings by remember { mutableStateOf(false) }
                 var showingDisclosure by remember { mutableStateOf(false) }
                 var showingPrivacy by remember { mutableStateOf(false) }
+                var showingFreeModels by remember { mutableStateOf(false) }
                 var setup by remember { mutableStateOf(currentSetup()) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
@@ -142,6 +144,16 @@ class MainActivity : ComponentActivity() {
                     LoginView()
                 } else if (gate == GateState.NEEDS_VERIFICATION && authUser != null) {
                     VerifyEmailView(authUser!!)
+                } else if (showingFreeModels) {
+                    FreeModelsView(
+                        settings = settings,
+                        store = store,
+                        onSettingsChange = { updated ->
+                            settings = updated
+                            store.save(updated)
+                        },
+                        onDone = { showingFreeModels = false }
+                    )
                 } else if (showingPrivacy) {
                     PrivacyView(onDone = { showingPrivacy = false })
                 } else if (showingSettings) {
@@ -163,6 +175,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearDiagnostics = { DiagnosticsLog.clear() },
                         onOpenPrivacy = { showingPrivacy = true },
+                        onBrowseFreeModels = { showingFreeModels = true },
                         onOpenUrl = { url ->
                             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                         },
@@ -182,6 +195,7 @@ class MainActivity : ComponentActivity() {
                             store.save(updated)
                         },
                         onOpenSettings = { showingSettings = true },
+                        onBrowseFreeModels = { showingFreeModels = true },
                         onTalkToggle = {
                             when {
                                 agentState.sessionActive -> TalkSession.stopSession("Stopped")
