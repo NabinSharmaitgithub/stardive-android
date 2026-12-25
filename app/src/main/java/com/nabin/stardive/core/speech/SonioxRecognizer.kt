@@ -147,9 +147,14 @@ class SonioxRecognizer(
                             )
                             scheduleReconnect(gen)
                         } else {
+                            DiagnosticsLog.log(
+                                "Soniox refused: ${message.code} ${message.message}",
+                                isError = true)
                             fatal(
-                                "Soniox refused the session (${message.code}): " +
-                                    message.message
+                                com.nabin.stardive.shared.ProviderFailover
+                                    .plainMessage("Soniox", message.code,
+                                        message.message) +
+                                    " — switched to Android Speech."
                             )
                         }
                     }

@@ -235,7 +235,10 @@ fun SettingsView(
                                         else spec.defaultBaseUrl,
                                         key, settings.effectiveModel())
                                 }.fold(onSuccess = { true to it },
-                                    onFailure = { false to (it.message ?: "Connection failed") })
+                                    onFailure = { false to ProviderFailover.plainMessage(
+                                        spec.label,
+                                        (it as? com.nabin.stardive.core.actionmodels.ProviderException)
+                                            ?.statusCode ?: 0, it.message) })
                             },
                             onOpenUrl = onOpenUrl
                         )
@@ -942,7 +945,10 @@ private fun OpenRouterKeyEditor(store: SettingsStore, onOpenUrl: (String) -> Uni
             runCatching { OpenRouterClient.testConnection(key) }
                 .fold(
                     onSuccess = { true to it },
-                    onFailure = { false to (it.message ?: "Connection failed") }
+                    onFailure = { false to ProviderFailover.plainMessage(
+                        "OpenRouter",
+                        (it as? com.nabin.stardive.core.actionmodels.ProviderException)
+                            ?.statusCode ?: 0, it.message) }
                 )
         },
         onOpenUrl = onOpenUrl
@@ -1354,6 +1360,56 @@ private fun DoctorSection(
             .joinToString(" → ") { Providers.byId(it).label }
             .ifBlank { "none available" },
             style = MaterialTheme.typography.bodySmall)
+        // Provider health: last success/error per provider.
+        Text("Provider health", fontWeight = FontWeight.SemiBold)
+        Providers.ALL.filter { !it.needsKey || store.hasProviderKey(it.id) }
+            .forEach { p ->
+                val (okAt, err) = store.providerHealth(p.id)
+                val fmt = java.text.DateFormat.getTimeInstance(
+                    java.text.DateFormat.SHORT)
+                Text(p.label + ": " + when {
+                    err != null && (okAt == null || err.first > okAt) ->
+                        err.second + " (" + fmt.format(java.util.Date(err.first)) + ")"
+                    okAt != null -> "last worked " + fmt.format(java.util.Date(okAt))
+                    else -> "not tried yet"
+                }, style = MaterialTheme.typography.bodySmall)
+            }
+        store.failoverHistory().take(5).forEach { line ->
+            val parts = line.split("|", limit = 3)
+            if (parts.size == 3) Text(
+                "• " + parts[2],
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+        }
+        var testAllResult by remember { mutableStateOf<String?>(null) }
+        var testingAll by remember { mutableStateOf(false) }
+        Button(
+            onClick = {
+                testingAll = true; testAllResult = null
+                scope.launch {
+                    val results = mutableListOf<String>()
+                    Providers.ALL.filter {
+                        !it.needsKey || store.hasProviderKey(it.id)
+                    }.forEach { p ->
+                        val r = runCatching {
+                            ProviderClient.testConnection(p, p.defaultBaseUrl,
+                                store.providerKey(p.id),
+                                ProviderFailover.defaultModelFor(p.id))
+                        }.fold(onSuccess = { "✓ ${p.label}" },
+                            onFailure = { "✗ " + ProviderFailover.plainMessage(
+                                p.label,
+                                (it as? com.nabin.stardive.core.actionmodels.ProviderException)
+                                    ?.statusCode ?: 0, it.message) })
+                        results += r
+                    }
+                    testAllResult = results.joinToString("\n")
+                    testingAll = false
+                }
+            },
+            enabled = !testingAll,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(if (testingAll) "Testing…" else "Test all providers") }
+        testAllResult?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         row("Soniox key (optional)", store.hasSonioxKey(),
             "without it, Automatic uses Android Speech")
         Text(
@@ -1371,7 +1427,9 @@ private fun DoctorSection(
                             spec, settings.effectiveBaseUrl(),
                             store.providerKey(spec.id), settings.effectiveModel())
                     }.fold(onSuccess = { it },
-                        onFailure = { it.message ?: "Ping failed" })
+                        onFailure = { ProviderFailover.plainMessage(spec.label,
+                            (it as? com.nabin.stardive.core.actionmodels.ProviderException)
+                                ?.statusCode ?: 0, it.message) })
                     pinging = false
                 }
             },

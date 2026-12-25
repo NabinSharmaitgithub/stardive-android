@@ -23,6 +23,47 @@ class ProviderFailoverTest {
             ProviderFailover.cooldownMs(429, "50 requests per day", null))
     }
 
+    @Test fun classifyAllProviders() {
+        val k = ProviderFailover.ErrorKind::class
+        assertEquals(ProviderFailover.ErrorKind.TRANSIENT,
+            ProviderFailover.classify(503, "Provider returned error"))
+        assertEquals(ProviderFailover.ErrorKind.TRANSIENT,
+            ProviderFailover.classify(502, "bad gateway"))
+        assertEquals(ProviderFailover.ErrorKind.MODEL_UNAVAILABLE,
+            ProviderFailover.classify(404, "No endpoints found for model"))
+        assertEquals(ProviderFailover.ErrorKind.AUTH,
+            ProviderFailover.classify(401, "invalid api key"))
+        assertEquals(ProviderFailover.ErrorKind.NETWORK,
+            ProviderFailover.classify(0, "Unable to resolve host"))
+        assertEquals(ProviderFailover.ErrorKind.EMPTY,
+            ProviderFailover.classify(502, "empty response"))
+        assertEquals(ProviderFailover.ErrorKind.CONTENT_FILTER,
+            ProviderFailover.classify(400, "content filter"))
+        assertTrue(ProviderFailover.isFailoverError(503, "x"))
+        assertTrue(ProviderFailover.isRetryable(504, "gateway timeout"))
+        assertFalse(ProviderFailover.isRetryable(401, "bad key"))
+        // Plain messages never contain raw status/JSON.
+        val plain = ProviderFailover.plainMessage("OpenRouter", 503,
+            "{\"error\":{\"message\":\"Provider returned error\"}}")
+        assertEquals("OpenRouter is busy right now", plain)
+        assertTrue(ProviderFailover.plainMessage("NVIDIA", 401, "x")
+            .contains("Settings"))
+    }
+
+    @Test fun backoffAndModelChains() {
+        assertEquals(800L, ProviderFailover.backoffMs(0))
+        assertEquals(2400L, ProviderFailover.backoffMs(1, null, 400))
+        assertEquals(5000L, ProviderFailover.backoffMs(0, 5))
+        val chain = ProviderFailover.modelChainFor("nvidia",
+            "meta/llama-3.2-90b-vision-instruct")
+        assertEquals("meta/llama-3.2-90b-vision-instruct", chain.first())
+        assertTrue(chain.size > 1)
+        assertTrue(ProviderFailover.modelChainFor("openrouter",
+            "x/y:free").contains("openrouter/free"))
+        assertTrue(ProviderFailover.modelChainFor("gemini",
+            "gemini-2.5-flash").contains("gemini-2.5-flash-lite"))
+    }
+
     @Test fun orderPersistenceAndMove() {
         val order = ProviderFailover.parseOrder("gemini,nvidia,bogus,gemini")
         assertEquals(listOf("gemini", "nvidia"), order.take(2))

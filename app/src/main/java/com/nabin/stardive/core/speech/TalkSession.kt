@@ -38,6 +38,7 @@ object TalkSession {
     /** Local command already fired from a partial; its final is a repeat. */
     private var firedPartialCommand: String? = null
     private var stopping = false
+    private var sonioxFellBack = false
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var audioFocusRequest: android.media.AudioFocusRequest? = null
 
@@ -78,6 +79,7 @@ object TalkSession {
 
         if (!logic.onTalk()) return
         stopping = false
+        sonioxFellBack = false
         firedPartialCommand = null
         AgentController.sessionStopHook = { stopSession("Stopped") }
         AgentState.update {
@@ -184,7 +186,7 @@ object TalkSession {
         }
     }
 
-    private val speechListener = object : SpeechListener {
+    private val speechListener: SpeechListener = object : SpeechListener {
         override fun onPartial(text: String) {
             if (!logic.isActive) return
             AgentState.update { it.copy(heard = text, listening = true) }
@@ -231,6 +233,26 @@ object TalkSession {
         }
 
         override fun onFatal(message: String) {
+            // Soniox failure: fall back to Android Speech once instead
+            // of ending the session with a raw error.
+            val ctx = appContext
+            if (soniox != null && !sonioxFellBack && ctx != null &&
+                logic.isActive) {
+                sonioxFellBack = true
+                soniox?.stop(); soniox = null
+                DiagnosticsLog.log("Soniox failed, using Android Speech: $message",
+                    isError = true)
+                AgentState.update {
+                    it.copy(voiceEngine = VoiceEngine.ANDROID.title,
+                        status = message, listening = true)
+                }
+                val settings = SettingsStore(ctx).load()
+                androidSpeech = AndroidSpeechRecognizer(
+                    context = ctx, languageTag = settings.voiceLanguage,
+                    preferOffline = settings.preferOfflineVoice,
+                    listener = speechListener).also { it.start() }
+                return
+            }
             AgentState.update { it.copy(lastError = message) }
             DiagnosticsLog.log(message, isError = true)
             stopSession(message)

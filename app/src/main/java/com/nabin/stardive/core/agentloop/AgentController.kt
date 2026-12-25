@@ -340,78 +340,127 @@ object AgentController {
                 var allLimitedMessage: String? = null
                 val triedProviders = mutableSetOf(settings.provider)
                 routeLoop@ while (true) {
-                var limitError: ProviderException? = null
+                var failError: ProviderException? = null
+                var answered = false
 
                 for ((modelIndex, model) in models.withIndex()) {
+                    var attempt = 0
+                    while (true) {
                     try {
-                        AgentState.update { it.copy(doing = "Thinking… ($model)") }
+                        AgentState.update { it.copy(doing = "Thinking…") }
                         val inferStart = System.currentTimeMillis()
-                        ProviderClient.streamActions(
-                            spec = spec,
-                            baseUrl = settings.effectiveBaseUrl(),
-                            apiKey = apiKey,
-                            model = model,
-                            systemPrompt = PromptBuilder.systemPrompt(),
-                            userPrompt = userPrompt,
-                            screenshotBase64 = screenshot
-                        ) { line ->
-                            val action = ActionParser.parseLine(line)
-                                ?: return@streamActions true // ignore prose lines
-                            actionsThisRound++
-                            val result = execute(context, action, elements, goal)
-                            val target = labelFor(action, elements)
-                            history += action.describe(target) +
-                                (if (target != null) " ($target)" else "") + " -> ok"
-                            when (result) {
-                                Outcome.DONE -> {
-                                    roundOutcome = Outcome.DONE
-                                    finalMessage = (action as? AgentAction.Done)?.summary ?: "Done"
+                        val actionsBefore = actionsThisRound
+                        // Watchdog: a hung provider must not leave Talk
+                        // stuck on Thinking forever.
+                        val reply = kotlinx.coroutines.withTimeoutOrNull(75_000) {
+                            ProviderClient.streamActions(
+                                spec = spec,
+                                baseUrl = settings.effectiveBaseUrl(),
+                                apiKey = apiKey,
+                                model = model,
+                                systemPrompt = PromptBuilder.systemPrompt(),
+                                userPrompt = userPrompt,
+                                screenshotBase64 = screenshot
+                            ) { line ->
+                                val action = ActionParser.parseLine(line)
+                                    ?: return@streamActions true
+                                actionsThisRound++
+                                val result = execute(context, action, elements, goal)
+                                val target = labelFor(action, elements)
+                                history += action.describe(target) +
+                                    (if (target != null) " ($target)" else "") + " -> ok"
+                                when (result) {
+                                    Outcome.DONE -> {
+                                        roundOutcome = Outcome.DONE
+                                        finalMessage = (action as? AgentAction.Done)?.summary ?: "Done"
+                                    }
+                                    Outcome.FAILED -> {
+                                        roundOutcome = Outcome.FAILED
+                                        finalMessage = (action as? AgentAction.Fail)?.reason
+                                            ?: "Could not complete"
+                                    }
+                                    Outcome.ABORTED -> {
+                                        roundOutcome = Outcome.ABORTED
+                                        finalMessage = "Cancelled during safety countdown"
+                                    }
+                                    Outcome.CONTINUE -> Unit
                                 }
-                                Outcome.FAILED -> {
-                                    roundOutcome = Outcome.FAILED
-                                    finalMessage = (action as? AgentAction.Fail)?.reason
-                                        ?: "Could not complete"
-                                }
-                                Outcome.ABORTED -> {
-                                    roundOutcome = Outcome.ABORTED
-                                    finalMessage = "Cancelled during safety countdown"
-                                }
-                                Outcome.CONTINUE -> Unit
+                                roundOutcome == Outcome.CONTINUE
                             }
-                            // Keep streaming only while still continuing.
-                            roundOutcome == Outcome.CONTINUE
+                        } ?: throw ProviderException(
+                            "${spec.label} timeout: no reply in 75s", 504)
+                        if (actionsThisRound == actionsBefore &&
+                            roundOutcome == Outcome.CONTINUE) {
+                            throw ProviderException(
+                                "${spec.label} empty response", 502)
                         }
                         SessionLog.record("inference", "Model $model round $step",
                             System.currentTimeMillis() - inferStart)
+                        store.recordProviderSuccess(settings.provider)
                         lastError = null
-                        break // model answered; don't try fallbacks
+                        answered = true
+                        break
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        lastError = e
-                        if (e is ProviderException && actionsThisRound == 0 &&
-                            ProviderFailover.isLimitError(e.statusCode, e.message)) {
-                            limitError = e
-                        }
+                        val pe = e as? ProviderException
+                            ?: ProviderException("${spec.label}: ${e.message}", 0)
+                        lastError = pe
+                        val plain = ProviderFailover.plainMessage(
+                            spec.label, pe.statusCode, pe.message)
+                        // Detail (raw status/JSON) goes to Diagnostics only.
                         DiagnosticsLog.log(
-                            "Model $model failed: ${e.message}", isError = actionsThisRound == 0
-                        )
-                        // Fall back only if nothing was executed yet this round.
-                        if (actionsThisRound > 0 || modelIndex == models.lastIndex) break
-                        AgentState.update { it.copy(doing = "Model failed, trying fallback…") }
+                            "Model $model failed: ${pe.message}",
+                            isError = actionsThisRound == 0)
+                        store.recordProviderError(settings.provider, plain,
+                            pe.message.orEmpty())
+                        if (actionsThisRound > 0) {
+                            // Already acted: don't retry this step, but
+                            // cool this provider down + switch for the
+                            // next step so we don't hit it again.
+                            failError = pe
+                            break
+                        }
+                        // Transient/network/empty: retry same model with
+                        // backoff (max 2) before model/provider fallback.
+                        if (ProviderFailover.isRetryable(pe.statusCode, pe.message) &&
+                            attempt < 2) {
+                            attempt++
+                            AgentState.update { it.copy(
+                                doing = "$plain — retrying…") }
+                            delay(ProviderFailover.backoffMs(attempt - 1,
+                                pe.retryAfterSeconds,
+                                (0..400).random().toLong()))
+                            continue
+                        }
+                        if (ProviderFailover.isFailoverError(
+                                pe.statusCode, pe.message)) {
+                            failError = pe
+                        }
+                        break
+                    }
+                    }
+                    if (answered || actionsThisRound > 0) break
+                    if (modelIndex < models.lastIndex) {
+                        AgentState.update { it.copy(
+                            doing = "Trying another ${spec.label} model…") }
                     }
                 }
 
-                val limit = limitError
-                if (limit == null || lastError == null || actionsThisRound > 0) break@routeLoop
-                // Provider limit hit: cooldown, fail over, retry step.
+                val failure = failError
+                if (failure == null || answered) break@routeLoop
+                // Any provider failure: cooldown + fail over in the
+                // user's order, retry this step on the next provider
+                // (or, if actions already ran, switch for next step).
                 val now = System.currentTimeMillis()
+                val plain = ProviderFailover.plainMessage(
+                    spec.label, failure.statusCode, failure.message)
                 val cooldown = ProviderFailover.cooldownMs(
-                    limit.statusCode, limit.message, limit.retryAfterSeconds)
+                    failure.statusCode, failure.message,
+                    failure.retryAfterSeconds)
                 store.setCooldown(settings.provider, now + cooldown)
                 SessionLog.record("info",
-                    "Limit reached on ${spec.label} (${limit.statusCode}); " +
-                        "cooldown ${cooldown / 1000}s")
+                    "$plain (${failure.statusCode}); cooldown ${cooldown / 1000}s")
                 val next = ProviderFailover.candidates(
                     settings.fallbackOrder, settings.alwaysFreeModels,
                     settings.provider, { store.hasProviderKey(it) },
@@ -419,20 +468,24 @@ object AgentController {
                     settings.effectiveBaseUrl())
                     .firstOrNull { it !in triedProviders }
                 if (next == null) {
-                    val earliest = store.activeCooldowns(now)
-                        .minByOrNull { it.second }?.second
-                    allLimitedMessage = "All providers are at their limit." +
-                        if (earliest != null) " Earliest retry " +
-                            java.text.DateFormat.getTimeInstance(
-                                java.text.DateFormat.SHORT)
-                                .format(java.util.Date(earliest)) + "."
-                        else " Add another provider key in Settings."
+                    if (actionsThisRound == 0) {
+                        val earliest = store.activeCooldowns(now)
+                            .minByOrNull { it.second }?.second
+                        allLimitedMessage = "$plain. No other provider " +
+                            "available — add another key in Settings → " +
+                            "API Keys" + if (earliest != null)
+                                ", or retry after " +
+                                java.text.DateFormat.getTimeInstance(
+                                    java.text.DateFormat.SHORT)
+                                    .format(java.util.Date(earliest)) + "."
+                            else ", or pick Demo."
+                    }
                     break@routeLoop
                 }
                 triedProviders += next
                 val nextModel = ProviderFailover.defaultModelFor(next)
-                val switchMsg = "Limit reached — switched to " +
-                    "${Providers.byId(next).label}"
+                val switchMsg = "$plain — switched to " +
+                    Providers.byId(next).label
                 AgentState.update {
                     it.copy(doing = switchMsg, status = switchMsg)
                 }
@@ -444,6 +497,7 @@ object AgentController {
                 apiKey = store.providerKey(next)
                 models = settings.effectiveModelChain()
                 lastError = null
+                if (actionsThisRound > 0) break@routeLoop // next step uses new provider
                 if (next == "demo") {
                     for (line in DemoScript.linesFor(goal)) {
                         val action = ActionParser.parseLine(line) ?: continue
@@ -451,7 +505,7 @@ object AgentController {
                         val result = execute(context, action, elements, goal)
                         if (result == Outcome.DONE || result == Outcome.FAILED) {
                             roundOutcome = result
-                            finalMessage = "Demo finished (all providers limited)"
+                            finalMessage = "Demo finished (providers unavailable)"
                             break
                         }
                     }
@@ -466,7 +520,11 @@ object AgentController {
                 }
                 if (lastError != null && actionsThisRound == 0) {
                     outcome = Outcome.FAILED
-                    finalMessage = "Model request failed: ${lastError.message}"
+                    finalMessage = ProviderFailover.plainMessage(
+                        spec.label,
+                        (lastError as? ProviderException)?.statusCode ?: 0,
+                        lastError.message) +
+                        ". Try again, or check Settings → Doctor."
                     break
                 }
                 if (actionsThisRound == 0) {

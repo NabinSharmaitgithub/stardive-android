@@ -242,6 +242,14 @@ object ProviderClient {
                     if (!trimmed.startsWith("data:")) continue
                     val data = trimmed.removePrefix("data:").trim()
                     if (data == "[DONE]") break
+                    // Mid-stream error event (OpenRouter 503 provider
+                    // errors often arrive this way with HTTP 200).
+                    runCatching { JSONObject(data).optJSONObject("error") }
+                        .getOrNull()?.let { err ->
+                            val code = err.optInt("code", 503)
+                            throw ProviderException(
+                                "$label $code: ${errorMessage(data)}", code)
+                        }
                     val delta = deltaOf(data)
                     if (delta.isEmpty()) continue
                     full.append(delta)
@@ -260,6 +268,10 @@ object ProviderClient {
             }
             if (keepGoing && lineBuffer.isNotBlank()) onLine(lineBuffer.toString())
             return full.toString()
+        } catch (e: ProviderException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            throw ProviderException("$label network: ${e.message}", 0)
         } finally {
             conn.disconnect()
         }
@@ -283,6 +295,8 @@ object ProviderClient {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             return code to (stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty())
+        } catch (e: java.io.IOException) {
+            throw ProviderException("network: ${e.message}", 0)
         } finally {
             conn.disconnect()
         }
@@ -292,7 +306,12 @@ object ProviderClient {
         val parsed = runCatching {
             val err = JSONObject(body).opt("error")
             when (err) {
-                is JSONObject -> err.optString("message")
+                is JSONObject -> {
+                    val provider = err.optJSONObject("metadata")
+                        ?.optString("provider_name").orEmpty()
+                    val msg = err.optString("message")
+                    if (provider.isNotBlank()) "$msg (provider: $provider)" else msg
+                }
                 is String -> err
                 else -> JSONObject(body).optString("message")
             }

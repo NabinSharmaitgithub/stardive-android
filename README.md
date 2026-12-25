@@ -68,6 +68,20 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.6 — provider error resilience
+
+No more raw "503 Provider returned error" messages, on any provider
+(NVIDIA, Gemini, OpenRouter, OpenAI, Anthropic, custom/local, Soniox).
+Every failure is classified (busy, limit, model unavailable, bad key,
+network, empty reply, safety filter) and shown in plain language with
+automatic recovery: retry with backoff for transient errors, alternate
+model inside the same provider, then failover to your next keyed
+provider in your fallback order — the command continues. Bad keys are
+skipped until you re-check them in Settings → API Keys. Soniox voice
+failures fall back to Android Speech. Doctor shows last success/error
+per provider, failover history, and a Test all providers button. Raw
+detail stays in Diagnostics only.
+
 ## What's new in v1.3.5 — security hardening
 
 Audited against two security reels (bot probes + 18 vibe-code

@@ -60,14 +60,85 @@ object ProviderFailover {
         Providers.ALL.map { it.id }
             .filter { !Providers.byId(it).needsKey || hasKey(it) }
 
-    fun isLimitError(statusCode: Int, message: String?): Boolean {
-        if (statusCode == 429) return true
+    enum class ErrorKind { LIMIT, TRANSIENT, MODEL_UNAVAILABLE, AUTH,
+        NETWORK, EMPTY, CONTENT_FILTER, BAD_REQUEST, UNKNOWN }
+
+    /** Classify ANY provider failure (all providers, incl. Soniox). */
+    fun classify(statusCode: Int, message: String?): ErrorKind {
         val m = message.orEmpty().lowercase()
         val quotaWords = listOf("rate limit", "rate_limit", "quota",
             "too many requests", "limit reached", "billing", "insufficient",
-            "credits", "exhausted", "resource_exhausted")
-        return statusCode in setOf(402, 403) && quotaWords.any { it in m } ||
-            quotaWords.any { it in m } && statusCode in setOf(400, 429)
+            "credits", "exhausted", "resource_exhausted", "per day", "daily")
+        return when {
+            statusCode == 429 || (statusCode in setOf(400, 402, 403) &&
+                quotaWords.any { it in m }) -> ErrorKind.LIMIT
+            statusCode in setOf(401, 403) || listOf("invalid api key",
+                "invalid_api_key", "unauthorized", "authentication",
+                "api key not valid", "permission denied").any { it in m } ->
+                ErrorKind.AUTH
+            statusCode == 404 || listOf("no endpoints", "not found",
+                "model unavailable", "model_not_found", "does not exist",
+                "no available provider",
+                "not a valid model").any { it in m } ->
+                ErrorKind.MODEL_UNAVAILABLE
+            listOf("content filter", "content_filter", "safety filter",
+                "blocked by safety", "refused").any { it in m } ->
+                ErrorKind.CONTENT_FILTER
+            listOf("empty response", "no actions", "no content").any { it in m } ->
+                ErrorKind.EMPTY
+            statusCode in setOf(408, 425, 500, 502, 503, 504, 529) ||
+                listOf("overloaded", "temporarily", "service unavailable",
+                    "bad gateway", "gateway timeout", "internal error",
+                    "provider returned", "upstream").any { it in m } ->
+                ErrorKind.TRANSIENT
+            statusCode == 0 || listOf("network", "timeout", "timed out",
+                "unable to resolve", "connection", "socket", "dns",
+                "malformed", "unexpected end").any { it in m } ->
+                ErrorKind.NETWORK
+            statusCode in 400..499 -> ErrorKind.BAD_REQUEST
+            else -> ErrorKind.UNKNOWN
+        }
+    }
+
+    fun isLimitError(statusCode: Int, message: String?): Boolean =
+        classify(statusCode, message) == ErrorKind.LIMIT
+
+    /** Every classified failure can fail over to another keyed provider. */
+    fun isFailoverError(statusCode: Int, message: String?): Boolean =
+        classify(statusCode, message) != ErrorKind.UNKNOWN || statusCode != 0
+
+    fun isRetryable(statusCode: Int, message: String?): Boolean =
+        classify(statusCode, message) in setOf(
+            ErrorKind.TRANSIENT, ErrorKind.NETWORK, ErrorKind.EMPTY)
+
+    /** Plain user message — never raw JSON/status text. */
+    fun plainMessage(providerLabel: String, statusCode: Int,
+                     message: String?): String =
+        when (classify(statusCode, message)) {
+            ErrorKind.LIMIT -> "$providerLabel hit its request limit"
+            ErrorKind.TRANSIENT -> "$providerLabel is busy right now"
+            ErrorKind.MODEL_UNAVAILABLE ->
+                "That $providerLabel model isn't available right now"
+            ErrorKind.AUTH -> "$providerLabel rejected the key — re-check " +
+                "your $providerLabel key in Settings → API Keys"
+            ErrorKind.NETWORK ->
+                "Couldn't reach $providerLabel — check your internet connection"
+            ErrorKind.EMPTY -> "$providerLabel returned an empty reply"
+            ErrorKind.CONTENT_FILTER ->
+                "$providerLabel blocked that request with its safety filter"
+            ErrorKind.BAD_REQUEST ->
+                "$providerLabel couldn't accept that request — try another model"
+            ErrorKind.UNKNOWN -> "$providerLabel had a problem"
+        }
+
+    /** Backoff before retry attempt 1,2 (jitter supplied 0..400ms). */
+    fun backoffMs(attempt: Int, retryAfterSeconds: Long? = null,
+                  jitterMs: Long = 0): Long {
+        if (retryAfterSeconds != null && retryAfterSeconds in 1..30) {
+            return retryAfterSeconds * 1000
+        }
+        val base = when (attempt) { 0 -> 800L; 1 -> 2_000L; else -> 4_000L }
+        return base + jitterMs.coerceIn(0, 400)
     }
 
     /** Cooldown: Retry-After wins; daily quota longer; default 60s. */
@@ -79,7 +150,29 @@ object ProviderFailover {
         val m = message.orEmpty().lowercase()
         val daily = listOf("per day", "daily", "requests per day", "rpd",
             "quota exceeded for metric").any { it in m }
-        return if (daily) 4 * 60 * 60 * 1000L else 60_000L
+        return when {
+            daily -> 4 * 60 * 60 * 1000L
+            classify(statusCode, message) == ErrorKind.AUTH ->
+                30 * 60 * 1000L // skipped until key re-checked/changed
+            classify(statusCode, message) == ErrorKind.MODEL_UNAVAILABLE ->
+                10 * 60 * 1000L
+            classify(statusCode, message) == ErrorKind.TRANSIENT ->
+                2 * 60 * 1000L
+            else -> 60_000L
+        }
+    }
+
+    /** Alternate models to try inside the same provider before failover. */
+    fun modelChainFor(provider: String, chosen: String): List<String> {
+        val alternates = when (provider) {
+            "openrouter" -> listOf("openrouter/free") +
+                FreeModels.OPENROUTER_FREE_VISION
+            "nvidia" -> FreeModels.NVIDIA_FREE_VISION
+            "gemini" -> FreeModels.GEMINI_FREE
+            else -> emptyList()
+        }
+        return (listOf(chosen) + alternates).map { it.trim() }
+            .filter { it.isNotBlank() }.distinct().take(4)
     }
 
     fun defaultModelFor(provider: String): String = when (provider) {

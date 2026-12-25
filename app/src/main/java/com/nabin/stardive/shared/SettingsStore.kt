@@ -49,10 +49,11 @@ data class StardiveSettings(
     fun effectiveModelChain(): List<String> =
         if (alwaysFreeModels && provider == "openrouter") {
             val chosen = providerModel.trim()
-            if (FreeModels.isFree("openrouter", chosen)) listOf(chosen)
-            else FreeModels.OPENROUTER_FREE_VISION.take(3)
+            if (FreeModels.isFree("openrouter", chosen))
+                ProviderFailover.modelChainFor("openrouter", chosen)
+            else FreeModels.OPENROUTER_FREE_VISION.take(4)
         } else if (provider == "openrouter") modelChain()
-        else listOf(effectiveModel())
+        else ProviderFailover.modelChainFor(provider, effectiveModel())
     fun effectiveBaseUrl(): String =
         // Hosted providers always use their official endpoint so a
         // tampered/custom base URL can never exfiltrate the API key.
@@ -188,8 +189,11 @@ class SettingsStore(context: Context) {
     // original slot so existing installs keep their key.
     fun hasProviderKey(provider: String): Boolean =
         if (provider == "openrouter") hasApiKey() else hasSecret(slotFor(provider))
-    fun saveProviderKey(provider: String, plain: String) =
-        if (provider == "openrouter") saveApiKey(plain) else saveSecret(slotFor(provider), plain)
+    fun saveProviderKey(provider: String, plain: String) {
+        if (provider == "openrouter") saveApiKey(plain)
+        else saveSecret(slotFor(provider), plain)
+        clearProviderCooldown(provider) // new key: provider usable again
+    }
     fun providerKey(provider: String): String? =
         if (provider == "openrouter") apiKey() else secret(slotFor(provider))
     fun clearProviderKey(provider: String) = saveProviderKey(provider, "")
@@ -199,6 +203,35 @@ class SettingsStore(context: Context) {
         prefs.getLong("cooldown_$provider", 0L)
     fun setCooldown(provider: String, untilMs: Long) {
         prefs.edit().putLong("cooldown_$provider", untilMs).apply()
+    }
+    // Provider health for Doctor: last success/error + failover history.
+    fun recordProviderSuccess(provider: String) {
+        prefs.edit().putString("health_ok_$provider",
+            System.currentTimeMillis().toString()).apply()
+    }
+    fun recordProviderError(provider: String, plain: String, detail: String) {
+        val now = System.currentTimeMillis()
+        val history = (listOf("$now|$provider|$plain") +
+            failoverHistory()).take(12)
+        prefs.edit()
+            .putString("health_err_$provider", "$now|$plain")
+            .putString("health_detail_$provider", detail.take(500))
+            .putString("failover_history", history.joinToString("\n"))
+            .apply()
+    }
+    fun providerHealth(provider: String): Pair<Long?, Pair<Long, String>?> {
+        val ok = prefs.getString("health_ok_$provider", null)?.toLongOrNull()
+        val err = prefs.getString("health_err_$provider", null)?.let {
+            val parts = it.split("|", limit = 2)
+            (parts[0].toLongOrNull() ?: 0L) to parts.getOrElse(1) { "" }
+        }
+        return ok to err
+    }
+    fun failoverHistory(): List<String> =
+        prefs.getString("failover_history", "")!!.lines()
+            .filter { it.isNotBlank() }
+    fun clearProviderCooldown(provider: String) {
+        prefs.edit().remove("cooldown_$provider").apply()
     }
     fun activeCooldowns(nowMs: Long = System.currentTimeMillis()):
             List<Pair<String, Long>> =

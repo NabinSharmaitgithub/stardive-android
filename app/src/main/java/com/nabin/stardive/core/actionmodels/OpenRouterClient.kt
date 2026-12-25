@@ -41,6 +41,10 @@ object OpenRouterClient {
             } else {
                 throw OpenRouterException("OpenRouter returned $code: ${errorMessage(body)}", code)
             }
+        } catch (e: OpenRouterException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            throw OpenRouterException("OpenRouter network: ${e.message}", 0)
         } finally {
             conn.disconnect()
         }
@@ -130,6 +134,12 @@ object OpenRouterClient {
                     if (!trimmed.startsWith("data:")) continue
                     val data = trimmed.removePrefix("data:").trim()
                     if (data == "[DONE]") break
+                    runCatching { JSONObject(data).optJSONObject("error") }
+                        .getOrNull()?.let { err ->
+                            val code = err.optInt("code", 503)
+                            throw OpenRouterException(
+                                "OpenRouter $code: ${errorMessage(data)}", code)
+                        }
                     val delta = runCatching {
                         JSONObject(data)
                             .optJSONArray("choices")
@@ -157,6 +167,10 @@ object OpenRouterClient {
                 onLine(lineBuffer.toString())
             }
             full.toString()
+        } catch (e: OpenRouterException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            throw OpenRouterException("OpenRouter network: ${e.message}", 0)
         } finally {
             conn.disconnect()
         }
@@ -169,7 +183,11 @@ object OpenRouterClient {
 
     private fun errorMessage(body: String): String {
         val parsed = runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("message")
+            val err = JSONObject(body).optJSONObject("error")
+            val provider = err?.optJSONObject("metadata")
+                ?.optString("provider_name").orEmpty()
+            val msg = err?.optString("message").orEmpty()
+            if (provider.isNotBlank()) "$msg (provider: $provider)" else msg
         }.getOrNull()
         return (parsed?.takeIf { it.isNotBlank() } ?: body.take(300)).ifBlank { "no details" }
     }
