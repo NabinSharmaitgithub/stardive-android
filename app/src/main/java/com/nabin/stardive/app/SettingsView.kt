@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import com.nabin.stardive.core.actionmodels.OpenRouterClient
 import com.nabin.stardive.core.actionmodels.ProviderClient
 import com.nabin.stardive.shared.AgentMode
+import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
 import com.nabin.stardive.shared.Providers
 import com.nabin.stardive.shared.SessionLog
@@ -214,7 +215,9 @@ fun SettingsView(
                             subtitle = if (spec.id == settings.provider) "Selected provider" else "Planner model",
                             badge = spec.badge,
                             badgeColor = Glass.accentBlue,
-                            editorFooter = "Key for ${spec.label}. Stored in the Android Keystore.",
+                            editorFooter = if (spec.id == "nvidia")
+                                "NVIDIA NIM key (starts nvapi-). Stored in the Android Keystore. Default model is vision-capable; edit it in Models below."
+                            else "Key for ${spec.label}. Stored in the Android Keystore.",
                             getKeyUrl = spec.getKeyUrl,
                             hasKey = { store.hasProviderKey(spec.id) },
                             saveKey = { store.saveProviderKey(spec.id, it) },
@@ -519,6 +522,45 @@ fun SettingsView(
                         }
                         }
                         Text(
+                            "Cursor size",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CursorSize.entries.forEach { size ->
+                                val selected =
+                                    CursorSize.fromId(settings.cursorSize) == size
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (selected) Glass.accentBlue
+                                            else MaterialTheme.colorScheme.onBackground
+                                                .copy(alpha = 0.08f)
+                                        )
+                                        .clickable {
+                                            onSettingsChange(
+                                                settings.copy(cursorSize = size.id))
+                                        }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "${size.label} ${size.dp}dp",
+                                        color = if (selected) Color.White
+                                        else MaterialTheme.colorScheme.onBackground,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold
+                                        else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                        Text(
                             "Robot, Web Hero and Hooded Monarch are original " +
                                 "Stardive companions " +
                                 "that pose for listening, thinking, working, " +
@@ -568,10 +610,16 @@ fun SettingsView(
                         Text(
                             when (spec.kind.name) {
                                 "DEMO" -> "Demo: nothing leaves your phone."
-                                else -> "Your command, screen element text" +
-                                    (if (settings.includeScreenshot) " and a screenshot" else "") +
-                                    " go to ${spec.label} (${settings.effectiveBaseUrl()}) " +
-                                    "with your key. Voice audio goes to Soniox only if you " +
+                                else -> (if (spec.id == "nvidia")
+                                    "NVIDIA NIM: your command, screen element text" +
+                                        (if (settings.includeScreenshot) " and a screenshot (image_url)" else "") +
+                                        " go to NVIDIA (integrate.api.nvidia.com) with your nvapi- key. "
+                                else
+                                    "Your command, screen element text" +
+                                        (if (settings.includeScreenshot) " and a screenshot" else "") +
+                                        " go to ${spec.label} (${settings.effectiveBaseUrl()}) " +
+                                        "with your key. ") +
+                                    "Voice audio goes to Soniox only if you " +
                                     "use Soniox; Android Speech may be on-device."
                             },
                             style = MaterialTheme.typography.bodySmall

@@ -29,6 +29,7 @@ import com.nabin.stardive.shared.AgentUiState
 import com.nabin.stardive.shared.CompanionLogic
 import com.nabin.stardive.shared.CompanionPose
 import com.nabin.stardive.shared.CursorPhase
+import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
 import com.nabin.stardive.shared.SettingsStore
 import com.nabin.stardive.shared.DiagnosticsLog
@@ -65,18 +66,20 @@ class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var collectJob: Job? = null
     private var cachedStyle: CursorStyle = CursorStyle.ROBOT
+    private var cachedSize: CursorSize = CursorSize.SMALL
     private var cachedShowCursor: Boolean = true
     private var settingsCachedAt: Long = 0L
 
-    private fun cursorSettings(): Pair<Boolean, CursorStyle> {
+    private fun cursorSettings(): Triple<Boolean, CursorStyle, CursorSize> {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - settingsCachedAt > 1000L) {
+        if (now - settingsCachedAt > 250L) {
             val loaded = SettingsStore(this).load()
             cachedShowCursor = loaded.showCursor
             cachedStyle = CursorStyle.fromId(loaded.cursorStyle)
+            cachedSize = CursorSize.fromId(loaded.cursorSize)
             settingsCachedAt = now
         }
-        return cachedShowCursor to cachedStyle
+        return Triple(cachedShowCursor, cachedStyle, cachedSize)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -161,6 +164,14 @@ class OverlayService : Service() {
                     if (state.countdown > 0) View.VISIBLE else View.GONE
                 updateHighlight(state.highlight)
                 updateCursor(state)
+            }
+        }
+        // Settings (style/size/show) apply live even between state
+        // emissions: re-render the cursor twice a second while shown.
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(500)
+                if (cursorView != null) updateCursor(AgentState.state.value)
             }
         }
     }
@@ -393,7 +404,7 @@ class OverlayService : Service() {
         if (!canDrawOverlays(this)) return
         val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        val (showCursor, style) = cursorSettings()
+        val (showCursor, style, cursorSize) = cursorSettings()
         val cursor = state.cursor
         val pose = CompanionLogic.poseFor(
             phase = cursor.phase,
@@ -427,6 +438,7 @@ class OverlayService : Service() {
             else (190 * density).toInt()
         view.cursor = cursor
         view.style = style
+        view.sizeDp = cursorSize.dp.toFloat()
         view.pose = pose
         view.level = state.level
         view.invalidate()
@@ -459,6 +471,7 @@ class OverlayService : Service() {
         var cursor: com.nabin.stardive.shared.CursorState =
             com.nabin.stardive.shared.CursorState()
         var style: CursorStyle = CursorStyle.ROBOT
+        var sizeDp: Float = CursorSize.SMALL.dp.toFloat()
         var pose: CompanionPose = CompanionPose.IDLE
         var level: Float = 0f
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -537,9 +550,9 @@ class OverlayService : Service() {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 3 * d
                     paint.color = accent
-                    canvas.drawCircle(cx, cy, 24 * d, paint)
+                    canvas.drawCircle(cx, cy, 15 * d, paint)
                     paint.alpha = 110
-                    canvas.drawCircle(cx, cy, 36 * d, paint)
+                    canvas.drawCircle(cx, cy, 23 * d, paint)
                     paint.alpha = 255
                     if (style == CursorStyle.HOODED_MONARCH) {
                         paint.style = Paint.Style.FILL
@@ -547,8 +560,8 @@ class OverlayService : Service() {
                         for (a in 0 until 8) {
                             val ang = a * Math.PI / 4
                             canvas.drawCircle(
-                                cx + (30 * d * kotlin.math.cos(ang)).toFloat(),
-                                cy + (30 * d * kotlin.math.sin(ang)).toFloat(),
+                                cx + (20 * d * kotlin.math.cos(ang)).toFloat(),
+                                cy + (20 * d * kotlin.math.sin(ang)).toFloat(),
                                 2.4f * d, paint)
                         }
                     }
@@ -557,7 +570,7 @@ class OverlayService : Service() {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 5 * d
                     paint.color = Color.argb(255, 245, 158, 11)
-                    canvas.drawArc(cx - 30 * d, cy - 30 * d, cx + 30 * d, cy + 30 * d,
+                    canvas.drawArc(cx - 20 * d, cy - 20 * d, cx + 20 * d, cy + 20 * d,
                         -90f, 360f * cursor.progress.coerceIn(0f, 1f), false, paint)
                 }
                 else -> Unit
@@ -583,11 +596,12 @@ class OverlayService : Service() {
                 val text = cursor.label.take(28)
                 paint.textSize = 12 * d
                 val w = paint.measureText(text) + 20 * d
-                canvas.drawRoundRect(cx - w / 2, cy + 72 * d, cx + w / 2, cy + 98 * d,
+                val labelTop = cy + (sizeDp / 2 + 10) * d
+                canvas.drawRoundRect(cx - w / 2, labelTop, cx + w / 2, labelTop + 26 * d,
                     13 * d, 13 * d, paint)
                 paint.color = Color.WHITE
                 paint.textAlign = Paint.Align.CENTER
-                canvas.drawText(text, cx, cy + 90 * d, paint)
+                canvas.drawText(text, cx, labelTop + 18 * d, paint)
             }
         }
 
@@ -609,20 +623,21 @@ class OverlayService : Service() {
             } ?: return false
             val t = System.currentTimeMillis()
             val bob = if (pose == CompanionPose.IDLE || pose == CompanionPose.LISTENING)
-                (kotlin.math.sin(t / 280.0) * 3 * d).toFloat() else 0f
+                (kotlin.math.sin(t / 280.0) * 1.5 * d).toFloat() else 0f
             val shake = if (pose == CompanionPose.ERROR)
-                (kotlin.math.sin(t / 40.0) * 4 * d).toFloat() else 0f
+                (kotlin.math.sin(t / 40.0) * 2 * d).toFloat() else 0f
             if (pose == CompanionPose.LISTENING) {
                 paint.style = Paint.Style.STROKE
                 paint.color = accent()
                 for (i in 1..2) {
                     paint.alpha = 160 - i * 55
                     paint.strokeWidth = 2.5f * d
-                    canvas.drawCircle(cx, cy, (52 + i * 16 + level * 14) * d, paint)
+                    canvas.drawCircle(cx, cy,
+                        (sizeDp * 0.55f + i * 10 + level * 10) * d, paint)
                 }
                 paint.alpha = 255
             }
-            val h = 118 * d
+            val h = sizeDp * d
             val w = h * bitmap.width / bitmap.height
             // Anchor: pointing fingertip / palm lands on the target
             // for acting poses; other poses centre on it.
@@ -644,11 +659,13 @@ class OverlayService : Service() {
             if (pose == CompanionPose.ERROR) {
                 paint.style = Paint.Style.FILL
                 paint.color = Color.rgb(244, 63, 94)
-                canvas.drawCircle(cx + 46 * d, cy - 52 * d, 13 * d, paint)
+                val badgeX = cx + (sizeDp * 0.42f) * d
+                val badgeY = cy - (sizeDp * 0.48f) * d
+                canvas.drawCircle(badgeX, badgeY, 10 * d, paint)
                 paint.color = Color.WHITE
-                paint.textSize = 16 * d
+                paint.textSize = 13 * d
                 paint.textAlign = Paint.Align.CENTER
-                canvas.drawText("!", cx + 46 * d, cy - 46 * d, paint)
+                canvas.drawText("!", badgeX, badgeY + 5 * d, paint)
             }
             return true
         }
@@ -759,6 +776,17 @@ class OverlayService : Service() {
         }
 
         private fun drawCompanion(canvas: Canvas, cx: Float, cy: Float, d: Float) {
+            // Drawn at the old ~118dp design size, scaled to the
+            // chosen cursor size around the target point so the
+            // pointing hand stays exactly on target.
+            canvas.save()
+            val scale = sizeDp / 118f
+            canvas.scale(scale, scale, cx, cy)
+            drawCompanionScaled(canvas, cx, cy, d)
+            canvas.restore()
+        }
+
+        private fun drawCompanionScaled(canvas: Canvas, cx: Float, cy: Float, d: Float) {
             val pal = palette()
             val time = System.currentTimeMillis()
             val bob = if (pose == CompanionPose.IDLE || pose == CompanionPose.LISTENING)

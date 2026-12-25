@@ -68,6 +68,25 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.3 — cursor-size character
+
+The companion character is now cursor-scale by default instead of
+mascot-scale: Settings → Voice → **Cursor size** — **Small 44dp**
+(default), Medium 64dp, Large 96dp, persisted and applied live
+(including **Test floating window**). The pointing fingertip/palm
+stays anchored on the tap target at every size, for both the sticker
+images and the drawn fallback characters. The floating pill is
+unchanged.
+
+**NVIDIA provider:** Settings → Models → Provider → **NVIDIA**
+(NVIDIA NIM, OpenAI-compatible at
+`https://integrate.api.nvidia.com/v1`). Paste your `nvapi-` key in
+Settings → API Keys → NVIDIA (stored in the Android Keystore, Test
+Connection included). Default model is the vision-capable
+`meta/llama-3.2-90b-vision-instruct` (screenshot sent as an
+`image_url` data URI); the model field is editable, e.g.
+`nvidia:nvidia/llama-3.1-nemotron-70b-instruct` via vendor:model.
+
 > **Personal cursor sticker pack (v1.3.2):** if `app/src/main/assets/cursors/`
 > contains pose PNGs (generated locally by `scripts/make-cursor-assets.py`
 > from your own sticker sheets), the companion cursor uses those exact

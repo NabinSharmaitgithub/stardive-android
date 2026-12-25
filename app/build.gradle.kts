@@ -16,8 +16,8 @@ android {
         applicationId = "com.nabin.stardive"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.3.2"
+        versionCode = 8
+        versionName = "1.3.3"
     }
 
     // Release signing comes from the environment or a gitignored

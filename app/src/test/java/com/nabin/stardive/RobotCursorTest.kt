@@ -3,6 +3,7 @@ package com.nabin.stardive
 import com.nabin.stardive.shared.CompanionLogic
 import com.nabin.stardive.shared.CompanionPose
 import com.nabin.stardive.shared.CursorPhase
+import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,6 +80,18 @@ class RobotCursorTest {
         assertEquals(7, CompanionLogic.stickerPoseIndex(CompanionPose.PAUSED))
         assertEquals(8, CompanionLogic.stickerPoseIndex(CompanionPose.ERROR))
         assertEquals(2, CompanionLogic.stickerPoseIndex(CompanionPose.IDLE))
+    }
+
+    @Test fun cursorSizeMapping() {
+        assertEquals(CursorSize.SMALL, CursorSize.fromId("small"))
+        assertEquals(CursorSize.MEDIUM, CursorSize.fromId("medium"))
+        assertEquals(CursorSize.LARGE, CursorSize.fromId("large"))
+        assertEquals(CursorSize.SMALL, CursorSize.fromId(null))
+        assertEquals(CursorSize.SMALL, CursorSize.fromId("huge"))
+        assertEquals(listOf(44, 64, 96), CursorSize.entries.map { it.dp })
+        assertEquals(
+            listOf("Small", "Medium", "Large"),
+            CursorSize.entries.map { it.label })
     }
 
     @Test fun posePriority() {

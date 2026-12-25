@@ -15,7 +15,8 @@ class ProviderException(message: String, val statusCode: Int = 0) : Exception(me
 
 /**
  * Thin HTTP adapters for every planner provider (Freefall "any model"):
- * OpenAI-compatible (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, custom),
+ * OpenAI-compatible (OpenAI, OpenRouter, NVIDIA NIM, Ollama, LM Studio, vLLM, custom)
+ * — screenshot sent as image_url data URI, as NIM vision models expect,
  * Anthropic Messages, and Gemini generateContent. All stream action lines
  * to [onLine] as they arrive. No vendor SDKs. Keys are passed in by the
  * caller from the Keystore and never logged.

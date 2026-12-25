@@ -29,6 +29,18 @@ class FreefallParityTest {
             Providers.parseVendorModel("openrouter:anthropic/claude-x"))
         assertEquals(null, Providers.parseVendorModel("nonsense"))
         assertEquals(null, Providers.parseVendorModel("openai:"))
+        assertEquals("nvidia" to "meta/llama-3.2-90b-vision-instruct",
+            Providers.parseVendorModel("nvidia:meta/llama-3.2-90b-vision-instruct"))
+    }
+
+    @Test fun nvidiaPreset() {
+        val spec = Providers.byId("nvidia")
+        assertEquals("NVIDIA", spec.label)
+        assertEquals("https://integrate.api.nvidia.com/v1", spec.defaultBaseUrl)
+        assertEquals("meta/llama-3.2-90b-vision-instruct", spec.defaultModel)
+        assertTrue(spec.needsKey)
+        assertEquals(com.nabin.stardive.shared.ProviderSpec.Kind.OPENAI_COMPAT, spec.kind)
+        assertEquals(null, Providers.baseUrlError(spec.defaultBaseUrl))
     }
 
     @Test fun localBaseUrls() {
