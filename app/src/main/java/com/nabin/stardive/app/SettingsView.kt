@@ -673,7 +673,7 @@ fun SettingsView(
                                 com.nabin.stardive.widgets.OverlayService.test(overlayContext)
                             },
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text("Test floating window (pill + cursor, 5s)") }
+                        ) { Text("Test floating window (pill + cursor + border + subtitles, 5s)") }
                         Text(
                             "If nothing appears: allow Display over other apps. " +
                                 "On Xiaomi/HyperOS also allow 'Display pop-up windows " +

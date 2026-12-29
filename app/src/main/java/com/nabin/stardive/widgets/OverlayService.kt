@@ -31,13 +31,22 @@ import com.nabin.stardive.shared.CompanionPose
 import com.nabin.stardive.shared.CursorPhase
 import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
+import com.nabin.stardive.shared.RainbowBorderLogic
 import com.nabin.stardive.shared.SettingsStore
+import com.nabin.stardive.shared.SubtitleLogic
 import com.nabin.stardive.shared.DiagnosticsLog
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Matrix
 import android.graphics.RectF
+import android.graphics.SweepGradient
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
+import android.view.Choreographer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,6 +72,8 @@ class OverlayService : Service() {
     private var cancelButton: Button? = null
     private var highlightView: View? = null
     private var cursorView: CursorView? = null
+    private var borderView: RainbowBorderView? = null
+    private var subtitleView: SubtitleView? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var collectJob: Job? = null
     private var cachedStyle: CursorStyle = CursorStyle.ROBOT
@@ -162,8 +173,10 @@ class OverlayService : Service() {
                 }
                 cancelButton?.visibility =
                     if (state.countdown > 0) View.VISIBLE else View.GONE
+                updateBorder(state)
                 updateHighlight(state.highlight)
                 updateCursor(state)
+                updateSubtitle(state)
             }
         }
         // Settings (style/size/show) apply live even between state
@@ -172,6 +185,7 @@ class OverlayService : Service() {
             while (true) {
                 kotlinx.coroutines.delay(500)
                 if (cursorView != null) updateCursor(AgentState.state.value)
+                updateSubtitle(AgentState.state.value)
             }
         }
     }
@@ -211,6 +225,10 @@ class OverlayService : Service() {
         highlightView = null
         cursorView?.let { runCatching { windowManager?.removeView(it) } }
         cursorView = null
+        borderView?.let { runCatching { windowManager?.removeView(it) } }
+        borderView = null
+        subtitleView?.let { runCatching { windowManager?.removeView(it) } }
+        subtitleView = null
         AgentState.update { it.copy(overlayVisible = false) }
         super.onDestroy()
     }
@@ -1183,6 +1201,370 @@ class OverlayService : Service() {
         }
     }
 
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    /**
+     * Animated rainbow border around the inside perimeter of the
+     * screen while the agent is active (listening / thinking /
+     * working / countdown), like the Bhavishya reference videos.
+     * Full-screen but FLAG_NOT_TOUCHABLE, so it can never block a
+     * tap, swipe or accessibility action; FLAG_SECURE keeps it out
+     * of screenshots sent to the model. No overlay permission means
+     * no border and no crash — the pill already logs that case.
+     */
+    private fun updateBorder(state: AgentUiState) {
+        if (!canDrawOverlays(this)) {
+            borderView?.let { runCatching { windowManager?.removeView(it) } }
+            borderView = null
+            return
+        }
+        val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+        if (!RainbowBorderLogic.isVisible(state)) {
+            // Fade out, then detach; the view stops its frame loop
+            // on detach so nothing animates while hidden.
+            borderView?.beginFadeOut {
+                borderView?.let { runCatching { wm.removeView(it) } }
+                borderView = null
+            }
+            return
+        }
+        val view = borderView ?: RainbowBorderView(this).also { borderView = it }
+        view.beginFadeIn()
+        if (view.parent == null) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_SECURE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0; y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+            runCatching { wm.addView(view, params) }
+                .onFailure {
+                    DiagnosticsLog.log("Rainbow border overlay failed: ${it.message}",
+                        isError = true)
+                    borderView = null
+                }
+        }
+    }
+
+    /**
+     * Subtitle bubble above the floating character, like the
+     * reference videos: the user's live transcript while listening,
+     * the agent's narration/status while working (the same text the
+     * pill shows — see SubtitleLogic). Plain white bubble, dark
+     * text, small tail toward the character; clamped on-screen and
+     * flipped below the character near the top edge. When no
+     * character is on screen (cursor styles that only appear while
+     * acting, or cursor off) it sits centred under the pill.
+     * Non-touchable and FLAG_SECURE like the rest of the overlay.
+     */
+    private fun updateSubtitle(state: AgentUiState) {
+        if (!canDrawOverlays(this)) {
+            subtitleView?.let { runCatching { windowManager?.removeView(it) } }
+            subtitleView = null
+            return
+        }
+        val text = SubtitleLogic.textFor(state)
+        val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+        if (text.isBlank()) {
+            subtitleView?.let { runCatching { wm.removeView(it) } }
+            subtitleView = null
+            return
+        }
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels
+        val screenH = metrics.heightPixels
+        val (showCursor, style, cursorSize) = cursorSettings()
+        val cursor = state.cursor
+        val sessionCompanion = CompanionLogic.showsCompanionWhenIdle(style) &&
+            (state.sessionActive || state.running || state.listening ||
+                state.countdown > 0)
+        val hasCharacter = showCursor && (cursor.visible || sessionCompanion)
+        val anchorX: Int
+        val anchorY: Int
+        val characterHalf: Int
+        if (hasCharacter) {
+            anchorX = if (cursor.visible) cursor.x else screenW - dp(64)
+            anchorY = if (cursor.visible) cursor.y else dp(190)
+            characterHalf = dp(cursorSize.dp / 2)
+        } else {
+            anchorX = screenW / 2
+            anchorY = dp(112)
+            characterHalf = 0
+        }
+        val bubbleWidth = minOf(dp(340), screenW - dp(32)).coerceAtLeast(dp(160))
+        val view = subtitleView ?: SubtitleView(this).also { subtitleView = it }
+        val bubbleHeight = view.measureHeight(text, bubbleWidth)
+        val margin = dp(12)
+        val left = SubtitleLogic.bubbleLeft(anchorX, bubbleWidth, screenW, margin)
+        val placement = if (hasCharacter) {
+            SubtitleLogic.bubbleTop(
+                anchorY, bubbleHeight, screenH, margin, dp(10), characterHalf)
+        } else {
+            SubtitleLogic.Placement(anchorY, flippedBelow = true)
+        }
+        view.setCaption(
+            text,
+            tailCenterX = SubtitleLogic.tailCenterX(anchorX, left, bubbleWidth, dp(28)),
+            flippedBelow = placement.flippedBelow
+        )
+        val params = WindowManager.LayoutParams(
+            bubbleWidth, bubbleHeight, overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_SECURE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = left; y = placement.top
+        }
+        runCatching {
+            if (view.parent == null) wm.addView(view, params)
+            else wm.updateViewLayout(view, params)
+        }.onFailure {
+            DiagnosticsLog.log("Subtitle overlay failed: ${it.message}", isError = true)
+        }
+    }
+
+    /**
+     * The rainbow screen-edge border: a thin saturated sweep-gradient
+     * stroke following the display's rounded corners, with wider
+     * low-alpha strokes underneath as the soft inner glow. The
+     * gradient rotates continuously (colours flow around the edge)
+     * on a Choreographer loop throttled to ~30fps, running only
+     * while the view is attached and visible/fading.
+     */
+    private class RainbowBorderView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.ROUND
+        }
+        private var shader: SweepGradient? = null
+        private val matrix = Matrix()
+        private var fadeInStart = 0L
+        private var fadeOutStart = 0L
+        private var onFadeOutComplete: (() -> Unit)? = null
+        private var lastFrameMs = 0L
+        private var framePosted = false
+
+        private val frameCallback = Choreographer.FrameCallback {
+            framePosted = false
+            if (!isAttachedToWindow) return@FrameCallback
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastFrameMs >= 33L) {
+                lastFrameMs = now
+                invalidate()
+            }
+            if (fadeOutStart > 0L && now - fadeOutStart >= FADE_MS) {
+                val done = onFadeOutComplete
+                onFadeOutComplete = null
+                done?.invoke()
+                return@FrameCallback
+            }
+            postFrame()
+        }
+
+        private fun postFrame() {
+            if (!framePosted && isAttachedToWindow) {
+                framePosted = true
+                Choreographer.getInstance().postFrameCallback(frameCallback)
+            }
+        }
+
+        fun beginFadeIn() {
+            if (fadeOutStart > 0L || fadeInStart == 0L) {
+                fadeInStart = android.os.SystemClock.elapsedRealtime()
+            }
+            fadeOutStart = 0L
+            onFadeOutComplete = null
+            postFrame()
+            invalidate()
+        }
+
+        fun beginFadeOut(onComplete: () -> Unit) {
+            if (!isAttachedToWindow) {
+                onComplete()
+                return
+            }
+            if (fadeOutStart == 0L) {
+                fadeOutStart = android.os.SystemClock.elapsedRealtime()
+            }
+            onFadeOutComplete = onComplete
+            postFrame()
+            invalidate()
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            postFrame()
+        }
+
+        override fun onDetachedFromWindow() {
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            framePosted = false
+            super.onDetachedFromWindow()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            shader = if (w > 0 && h > 0) {
+                SweepGradient(w / 2f, h / 2f, RainbowBorderLogic.COLORS, null)
+            } else null
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val gradient = shader ?: return
+            if (width == 0 || height == 0) return
+            val density = resources.displayMetrics.density
+            val now = android.os.SystemClock.elapsedRealtime()
+            val fade = when {
+                fadeOutStart > 0L ->
+                    1f - ((now - fadeOutStart).toFloat() / FADE_MS).coerceIn(0f, 1f)
+                fadeInStart > 0L ->
+                    ((now - fadeInStart).toFloat() / FADE_MS).coerceIn(0f, 1f)
+                else -> 1f
+            }
+            if (fade <= 0f) return
+            matrix.setRotate(
+                RainbowBorderLogic.rotationDegrees(now), width / 2f, height / 2f)
+            gradient.setLocalMatrix(matrix)
+            paint.shader = gradient
+            // Follow the display's own rounded corners when the
+            // platform reports them (API 31+), else a typical radius.
+            val cornerRadius = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                rootWindowInsets
+                    ?.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                    ?.radius?.toFloat()
+            } else null) ?: 30f * density
+            val inset = 2.75f * density
+            val rect = RectF(inset, inset, width - inset, height - inset)
+            val radius = (cornerRadius - inset).coerceAtLeast(8f * density)
+            // Soft inner glow first (wide, faint), thin bright core last.
+            val strokes = listOf(
+                18f to 26, 12f to 44, 7f to 72, 3.5f to 255
+            )
+            for ((widthDp, alpha) in strokes) {
+                paint.strokeWidth = widthDp * density
+                paint.alpha = (alpha * fade).toInt().coerceIn(0, 255)
+                canvas.drawRoundRect(rect, radius, radius, paint)
+            }
+            paint.alpha = 255
+            paint.shader = null
+        }
+
+        companion object {
+            private const val FADE_MS = 250L
+        }
+    }
+
+    /**
+     * Plain white subtitle bubble with dark text and a small tail
+     * pointing at the character (down when above it, up when flipped
+     * below). Text wraps to at most 3 lines, ellipsised beyond.
+     * Software layer so the soft shadow renders on every device.
+     */
+    private class SubtitleView(context: Context) : View(context) {
+        private var caption: String = ""
+        private var tailCenterX: Int = 0
+        private var flippedBelow: Boolean = false
+        private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(17, 24, 39)
+            textSize = 16f * resources.displayMetrics.scaledDensity
+        }
+        private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(248, 255, 255, 255)
+            style = Paint.Style.FILL
+            setShadowLayer(
+                10f * resources.displayMetrics.density, 0f,
+                3f * resources.displayMetrics.density, Color.argb(90, 0, 0, 0))
+        }
+
+        init {
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        }
+
+        private fun density() = resources.displayMetrics.density
+
+        private fun layoutFor(text: String, bubbleWidth: Int): StaticLayout {
+            val textWidth = (bubbleWidth - (32 * density()).toInt()).coerceAtLeast(48)
+            return StaticLayout.Builder
+                .obtain(text, 0, text.length, textPaint, textWidth)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setLineSpacing(0f, 1.15f)
+                .setMaxLines(3)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .build()
+        }
+
+        fun measureHeight(text: String, bubbleWidth: Int): Int {
+            val layout = layoutFor(text, bubbleWidth)
+            return layout.height + (24 * density()).toInt() +
+                (10 * density()).toInt() // padding + tail
+        }
+
+        fun setCaption(text: String, tailCenterX: Int, flippedBelow: Boolean) {
+            caption = text
+            this.tailCenterX = tailCenterX
+            this.flippedBelow = flippedBelow
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (caption.isBlank() || width == 0) return
+            val d = density()
+            val tailH = 10f * d
+            val bubbleTop = if (flippedBelow) tailH else 0f
+            val bubbleBottom = if (flippedBelow) height.toFloat() else height - tailH
+            val radius = 18f * d
+            val path = android.graphics.Path().apply {
+                addRoundRect(
+                    RectF(0f, bubbleTop, width.toFloat(), bubbleBottom),
+                    radius, radius, android.graphics.Path.Direction.CW)
+                val halfTail = 9f * d
+                if (flippedBelow) {
+                    moveTo(tailCenterX - halfTail, bubbleTop + 1f)
+                    lineTo(tailCenterX.toFloat(), 0f)
+                    lineTo(tailCenterX + halfTail, bubbleTop + 1f)
+                } else {
+                    moveTo(tailCenterX - halfTail, bubbleBottom - 1f)
+                    lineTo(tailCenterX.toFloat(), height.toFloat())
+                    lineTo(tailCenterX + halfTail, bubbleBottom - 1f)
+                }
+                close()
+            }
+            canvas.drawPath(path, bubblePaint)
+            val layout = layoutFor(caption, width)
+            canvas.save()
+            canvas.translate(16f * d, bubbleTop + 12f * d)
+            layout.draw(canvas)
+            canvas.restore()
+        }
+    }
+
+
     private fun buildNotification(): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1226,6 +1608,7 @@ class OverlayService : Service() {
                 // verified: Listening -> Thinking -> Working -> Done.
                 AgentState.update { it.copy(
                     doing = "Floating window test — Listening",
+                    heard = "Open Spotify and make a wedding playlist",
                     listening = true, sessionActive = true, lastError = "",
                     status = "Listening…",
                     cursor = com.nabin.stardive.shared.CursorState()) }
@@ -1234,7 +1617,7 @@ class OverlayService : Service() {
                     doing = "Thinking…", listening = false, running = true) }
                 kotlinx.coroutines.delay(1200)
                 AgentState.update { it.copy(
-                    doing = "Working — test tap",
+                    doing = "Opening Spotify and creating your playlist",
                     cursor = com.nabin.stardive.shared.CursorState(
                         w / 2, h / 2, CursorPhase.CLICK, "Test tap",
                         trail = com.nabin.stardive.shared.CursorLogic

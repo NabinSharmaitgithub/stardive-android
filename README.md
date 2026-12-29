@@ -68,6 +68,18 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.7 — rainbow border + subtitles
+
+While the agent is active (listening, thinking, working, or paused
+on a countdown) an animated rainbow border glows around the inside
+perimeter of the screen, colours flowing continuously around the
+edge; it hides when idle/done. A white subtitle bubble above the
+floating character shows your live transcript while listening and
+the agent's narration/status while it works, following the
+character and flipping/clamping at screen edges. Both are
+non-touchable overlays and stay out of screenshots sent to the
+model. Preview both in Settings → Test floating window.
+
 ## What's new in v1.3.6 — provider error resilience
 
 No more raw "503 Provider returned error" messages, on any provider
