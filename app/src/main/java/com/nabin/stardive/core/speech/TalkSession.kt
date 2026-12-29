@@ -232,7 +232,9 @@ object TalkSession {
             if (logic.isActive) AgentState.update { it.copy(level = level) }
         }
 
-        override fun onFatal(message: String) {
+        override fun onFatal(rawMessage: String) {
+            val message = com.nabin.stardive.shared.ProviderFailover
+                .sanitizeUserMessage(rawMessage)
             // Soniox failure: fall back to Android Speech once instead
             // of ending the session with a raw error.
             val ctx = appContext

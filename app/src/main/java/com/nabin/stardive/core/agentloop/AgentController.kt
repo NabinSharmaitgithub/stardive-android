@@ -162,6 +162,20 @@ object AgentController {
     private suspend fun runAgentLoop(context: Context, goal: String) {
         val store = SettingsStore(context)
         var settings = store.load()
+        // Retired model selection (e.g. NVIDIA Llama 3.2 vision, EOL
+        // 2026-11): auto-switch to the live default and persist,
+        // whatever the Always-free toggle says.
+        FreeModels.migrateRetired(settings.provider,
+            settings.effectiveModel()).takeIf { it.switched }?.let { route ->
+            settings = settings.copy(provider = route.provider,
+                providerModel = route.model)
+            store.save(settings)
+            route.notice?.let {
+                DiagnosticsLog.log(it)
+                SessionLog.record("info", it)
+                AgentState.update { st -> st.copy(status = it) }
+            }
+        }
         // Always use free models: auto-switch a paid selection to the
         // best free route before anything else (and persist + tell user).
         if (settings.alwaysFreeModels) {
@@ -342,6 +356,15 @@ object AgentController {
                 routeLoop@ while (true) {
                 var failError: ProviderException? = null
                 var answered = false
+                models = ProviderFailover.DeadModels.filter(
+                    settings.provider, models)
+                if (models.isEmpty()) {
+                    // Every model on this provider is retired/dead:
+                    // fail over to the next keyed provider.
+                    failError = ProviderException(
+                        "${spec.label} model unavailable: all models retired",
+                        410)
+                }
 
                 for ((modelIndex, model) in models.withIndex()) {
                     var attempt = 0
@@ -412,6 +435,22 @@ object AgentController {
                         DiagnosticsLog.log(
                             "Model $model failed: ${pe.message}",
                             isError = actionsThisRound == 0)
+                        if (ProviderFailover.classify(pe.statusCode,
+                                pe.message) ==
+                            ProviderFailover.ErrorKind.MODEL_UNAVAILABLE) {
+                            // Retired/gone: skip permanently this
+                            // session, continue with the next model /
+                            // provider in this same command.
+                            ProviderFailover.DeadModels.mark(
+                                settings.provider, model)
+                            DiagnosticsLog.log(
+                                "Model $model is no longer available — " +
+                                    "skipping it for this session")
+                            if (actionsThisRound == 0) {
+                                AgentState.update { it.copy(
+                                    doing = "$plain — trying another model…") }
+                            }
+                        }
                         store.recordProviderError(settings.provider, plain,
                             pe.message.orEmpty())
                         if (actionsThisRound > 0) {
@@ -524,7 +563,8 @@ object AgentController {
                         spec.label,
                         (lastError as? ProviderException)?.statusCode ?: 0,
                         lastError.message) +
-                        ". Try again, or check Settings → Doctor."
+                        ". I tried the other available models and " +
+                        "providers. Try again, or check Settings → Doctor."
                     break
                 }
                 if (actionsThisRound == 0) {
@@ -543,10 +583,17 @@ object AgentController {
             return
         } catch (e: Exception) {
             outcome = Outcome.FAILED
-            finalMessage = "Agent error: ${e.message}"
+            DiagnosticsLog.log(
+                "Agent error: ${e.javaClass.simpleName}: ${e.message}",
+                isError = true)
+            finalMessage = "Something went wrong while running that — " +
+                "details are in Settings → Diagnostics. Try again."
         }
 
         val isError = outcome == Outcome.FAILED
+        if (isError) {
+            finalMessage = ProviderFailover.sanitizeUserMessage(finalMessage)
+        }
         AgentState.update {
             it.copy(
                 running = false,

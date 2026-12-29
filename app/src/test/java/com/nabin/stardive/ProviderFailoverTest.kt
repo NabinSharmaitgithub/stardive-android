@@ -55,9 +55,15 @@ class ProviderFailoverTest {
         assertEquals(2400L, ProviderFailover.backoffMs(1, null, 400))
         assertEquals(5000L, ProviderFailover.backoffMs(0, 5))
         val chain = ProviderFailover.modelChainFor("nvidia",
-            "meta/llama-3.2-90b-vision-instruct")
-        assertEquals("meta/llama-3.2-90b-vision-instruct", chain.first())
+            "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b", chain.first())
         assertTrue(chain.size > 1)
+        // A retired chosen model never enters the chain.
+        val deadChain = ProviderFailover.modelChainFor("nvidia",
+            "meta/llama-3.2-11b-vision-instruct")
+        assertFalse(deadChain.any { it.contains("llama-3.2") })
+        assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b",
+            deadChain.first())
         assertTrue(ProviderFailover.modelChainFor("openrouter",
             "x/y:free").contains("openrouter/free"))
         assertTrue(ProviderFailover.modelChainFor("gemini",

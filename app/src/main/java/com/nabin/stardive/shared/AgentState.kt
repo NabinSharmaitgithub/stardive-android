@@ -61,12 +61,24 @@ object DiagnosticsLog {
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    fun log(message: String, isError: Boolean = false) {
+    /**
+     * [message] is diagnostics detail (may contain raw provider
+     * payloads, keys redacted) and is shown only in Settings →
+     * Diagnostics. The main UI error line is set ONLY from an
+     * explicit plain-language [userMessage] — never from [message].
+     * (v1.3.7 bug: a raw NVIDIA 410 JSON was mirrored to the home
+     * screen because every error log updated the UI.)
+     */
+    fun log(message: String, isError: Boolean = false,
+            userMessage: String? = null) {
         val entry = DiagnosticEntry(timeFormat.format(Date()), SecretRedactor.redact(message), isError)
         _entries.update { (listOf(entry) + it).take(50) }
         if (isError) {
-            _lastError.value = message
-            AgentState.update { it.copy(lastError = message) }
+            _lastError.value = SecretRedactor.redact(message)
+            if (userMessage != null) {
+                val plain = ProviderFailover.sanitizeUserMessage(userMessage)
+                AgentState.update { it.copy(lastError = plain) }
+            }
         }
     }
 

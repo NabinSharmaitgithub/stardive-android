@@ -13,7 +13,10 @@ class FreeModelsTest {
         assertTrue(FreeModels.isFree("openrouter", "openrouter/free"))
         assertTrue(FreeModels.isFree("gemini", "gemini-2.5-flash"))
         assertTrue(FreeModels.isFree("gemini", "gemini-2.5-flash-lite"))
-        assertTrue(FreeModels.isFree("nvidia", "meta/llama-3.2-90b-vision-instruct"))
+        assertTrue(FreeModels.isFree("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"))
+        // Retired NVIDIA models are never usable, free toggle or not.
+        assertFalse(FreeModels.isFree("nvidia", "meta/llama-3.2-90b-vision-instruct"))
+        assertFalse(FreeModels.isFree("nvidia", "meta/llama-3.2-11b-vision-instruct"))
         assertTrue(FreeModels.isFree("ollama", "llama3.1"))
         assertTrue(FreeModels.isFree("lmstudio", "local-model"))
         assertTrue(FreeModels.isFree("demo", "demo"))
@@ -44,9 +47,17 @@ class FreeModelsTest {
         assertEquals("demo",
             FreeModels.enforce("openai", "gpt-5-mini") { false }.provider)
         // A free selection is kept untouched.
-        val kept = FreeModels.enforce("nvidia", "meta/llama-3.2-90b-vision-instruct") { false }
+        val kept = FreeModels.enforce("nvidia",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b") { false }
         assertFalse(kept.switched)
         assertEquals("nvidia", kept.provider)
+        // A saved retired selection migrates to the live default.
+        val migrated = FreeModels.enforce("nvidia",
+            "meta/llama-3.2-11b-vision-instruct") { false }
+        assertTrue(migrated.switched)
+        assertEquals("nvidia", migrated.provider)
+        assertEquals(FreeModels.NVIDIA_FREE_VISION.first(), migrated.model)
+        assertTrue(migrated.notice!!.contains("retired"))
     }
 
     @Test fun defaultOnAndFreeChain() {

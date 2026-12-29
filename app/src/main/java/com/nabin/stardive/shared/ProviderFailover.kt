@@ -70,6 +70,11 @@ object ProviderFailover {
             "too many requests", "limit reached", "billing", "insufficient",
             "credits", "exhausted", "resource_exhausted", "per day", "daily")
         return when {
+            // Retired model (NVIDIA end-of-life answers 410 Gone with
+            // "has reached its end of life ... no longer available").
+            statusCode == 410 || listOf("end of life", "no longer available",
+                "model retired", "has been retired").any { it in m } ->
+                ErrorKind.MODEL_UNAVAILABLE
             statusCode == 429 || (statusCode in setOf(400, 402, 403) &&
                 quotaWords.any { it in m }) -> ErrorKind.LIMIT
             statusCode in setOf(401, 403) || listOf("invalid api key",
@@ -118,7 +123,7 @@ object ProviderFailover {
             ErrorKind.LIMIT -> "$providerLabel hit its request limit"
             ErrorKind.TRANSIENT -> "$providerLabel is busy right now"
             ErrorKind.MODEL_UNAVAILABLE ->
-                "That $providerLabel model isn't available right now"
+                "That $providerLabel model is no longer available"
             ErrorKind.AUTH -> "$providerLabel rejected the key — re-check " +
                 "your $providerLabel key in Settings → API Keys"
             ErrorKind.NETWORK ->
@@ -162,6 +167,43 @@ object ProviderFailover {
         }
     }
 
+    /**
+     * Models that answered model-unavailable (410/404) this session.
+     * Skipped permanently until the app restarts — a retired model
+     * will not come back mid-command, so never retry it.
+     */
+    object DeadModels {
+        private val dead = mutableSetOf<String>()
+        private fun key(provider: String, model: String) =
+            provider.lowercase() + "|" + model.trim().lowercase()
+        @Synchronized fun mark(provider: String, model: String) {
+            dead += key(provider, model)
+        }
+        @Synchronized fun isDead(provider: String, model: String): Boolean =
+            key(provider, model) in dead
+        @Synchronized fun filter(provider: String,
+                                   models: List<String>): List<String> =
+            models.filter { !isDead(provider, it) }
+        @Synchronized fun clear() = dead.clear()
+    }
+
+    /**
+     * Last-resort guard for anything shown in the main UI: raw
+     * provider payloads (JSON, status dumps) become plain language.
+     * Raw detail belongs in Diagnostics only.
+     */
+    fun sanitizeUserMessage(message: String): String {
+        val m = message.trim()
+        val looksRaw = m.contains("{") || m.contains("}") ||
+            Regex("(?i)\\b(http|status)\\s*[:=]?\\s*\\d{3}\\b").containsMatchIn(m) ||
+            Regex("(?i)\\b\\d{3}\\s*:\\s*\\{").containsMatchIn(m)
+        return if (looksRaw)
+            "The model provider had a problem — details are in " +
+                "Settings → Diagnostics. Try again, or check " +
+                "Settings → Doctor."
+        else m
+    }
+
     /** Alternate models to try inside the same provider before failover. */
     fun modelChainFor(provider: String, chosen: String): List<String> {
         val alternates = when (provider) {
@@ -171,8 +213,13 @@ object ProviderFailover {
             "gemini" -> FreeModels.GEMINI_FREE
             else -> emptyList()
         }
+        // Known-retired and session-dead models are never tried, and
+        // never eat a chain slot a live alternate could use.
         return (listOf(chosen) + alternates).map { it.trim() }
-            .filter { it.isNotBlank() }.distinct().take(4)
+            .filter { it.isNotBlank() && !FreeModels.isRetired(provider, it) }
+            .distinct()
+            .let { DeadModels.filter(provider, it) }
+            .take(4)
     }
 
     fun defaultModelFor(provider: String): String = when (provider) {

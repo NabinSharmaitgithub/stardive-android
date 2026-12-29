@@ -19,17 +19,64 @@ object FreeModels {
     /** Flash-Lite first: ~500/day free vs ~20/day for newest Flash. */
     val GEMINI_FREE = listOf("gemini-2.5-flash-lite", "gemini-2.5-flash")
     /**
-     * Curated NVIDIA free-endpoint vision models (checked 2026-12-25).
-     * NVIDIA /v1/models also lists models WITHOUT a free endpoint, so
-     * this list is curated, never fetched raw. Free = rate-limited
+     * Curated NVIDIA free-endpoint vision models (re-checked
+     * 2026-12-29 against live GET integrate.api.nvidia.com/v1/models:
+     * both Llama 3.2 vision IDs are gone from the catalog — 11B
+     * retired 2026-11-05, 90B retired 2026-11-16, both now HTTP 410).
+     * The list is curated, never fetched raw, because /v1/models also
+     * lists models without a free endpoint. Free = rate-limited
      * (~40 req/min, no published daily cap), not credits (ended 2025).
      */
     val NVIDIA_FREE_VISION = listOf(
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "meta/llama-3.2-90b-vision-instruct",
-        "meta/llama-3.2-11b-vision-instruct",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "google/gemma-3-12b-it"
     )
+
+    /**
+     * Known-retired model IDs per provider (HTTP 410 Gone / end of
+     * life). Never offered, never tried: a saved selection pointing
+     * at one is auto-switched to the live default (see migrateRetired)
+     * and model chains filter these out.
+     */
+    val RETIRED_MODELS: Map<String, Set<String>> = mapOf(
+        "nvidia" to setOf(
+            "meta/llama-3.2-11b-vision-instruct", // EOL 2026-11-05
+            "meta/llama-3.2-90b-vision-instruct", // EOL 2026-11-16
+            "nvidia/llama-3.1-nemotron-nano-vl-8b-v1",
+            "meta/llama-4-maverick-17b-128e-instruct",
+            "meta/llama-3.3-70b-instruct",
+            "meta/llama-3.1-70b-instruct",
+            "meta/llama-3.1-8b-instruct"
+        )
+    )
+
+    fun isRetired(provider: String, model: String): Boolean =
+        model.trim().lowercase() in
+            (RETIRED_MODELS[provider.lowercase()] ?: emptySet())
+
+    /** Live default a retired selection migrates to, or null. */
+    fun retiredReplacement(provider: String, model: String): String? =
+        if (!isRetired(provider, model)) null
+        else when (provider.lowercase()) {
+            "nvidia" -> NVIDIA_FREE_VISION.first()
+            "openrouter" -> OPENROUTER_FREE_VISION.first()
+            "gemini" -> GEMINI_FREE.first()
+            else -> Providers.byId(provider).defaultModel
+        }
+
+    /**
+     * Auto-switch a saved retired selection to the live default for
+     * the same provider. Runs regardless of Always-use-free-models:
+     * a retired model can never answer again.
+     */
+    fun migrateRetired(provider: String, model: String): Route {
+        val replacement = retiredReplacement(provider, model)
+            ?: return Route(provider, model, false, null)
+        return Route(provider, replacement, true,
+            "“$model” was retired by ${Providers.byId(provider).label} " +
+                "and no longer answers — switched to $replacement.")
+    }
 
     /** Honest per-provider free limit label (checked 2026-12-25). */
     fun limitLabel(provider: String): String = when (provider.lowercase()) {
@@ -43,6 +90,7 @@ object FreeModels {
     val LOCAL_PROVIDERS = setOf("ollama", "lmstudio", "vllm")
 
     fun isFree(provider: String, model: String, baseUrl: String = ""): Boolean {
+        if (isRetired(provider, model)) return false
         val m = model.trim().lowercase()
         return when (provider.lowercase()) {
             "demo" -> true
@@ -113,7 +161,8 @@ object FreeModels {
     /** Keep a free selection; auto-switch a paid one. */
     fun enforce(provider: String, model: String, baseUrl: String = "",
                 hasKey: (String) -> Boolean): Route =
-        if (isFree(provider, model, baseUrl)) Route(provider, model, false, null)
+        if (isRetired(provider, model)) migrateRetired(provider, model)
+        else if (isFree(provider, model, baseUrl)) Route(provider, model, false, null)
         else bestFreeRoute(hasKey,
             localConfigured = Providers.isLocalBaseUrl(baseUrl))
 }

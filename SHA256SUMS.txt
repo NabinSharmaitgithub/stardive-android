@@ -10,3 +10,4 @@ d69e2db98ea1c4527136907b370ab07d085897af60b9dad1f185614aadc93aff  stardive-andro
 fb367b526c86bc9ec6160adfd4ce93f86bdb0efe536c9c76bb1c612b182b4cff  stardive-android-v1.3.6.apk
 9f30e61fcf5a707ad6c9d91b41679159efd5a0cd9ffe0708ed498d8f40a65f94  stardive-android-debug.apk
 09e4eaf076abf009d6b71515b215d8bf784083c5f3fb352d5bfd732bc3ea2013  stardive-android-v1.3.7.apk
+daa4e23163e742aa03fee8eb6423210ce5d2084c661e7a8336efe6ec57d9986d  stardive-android-v1.3.8.apk

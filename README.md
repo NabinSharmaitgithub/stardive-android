@@ -68,6 +68,19 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.8 — retired-model fix, no raw errors
+
+Fixes a real phone bug: NVIDIA retired both Llama 3.2 vision models
+(11B on 2026-11-05, 90B on 2026-11-16), failover landed on one, and
+its raw HTTP 410 JSON showed on the home screen. The NVIDIA free
+vision list is now Nemotron 3.5 Super VL → Nemotron 3 Nano Omni →
+Gemma 3 12B (re-checked against NVIDIA's live catalog 2026-12-29).
+HTTP 410/404 model-unavailable is classified, that model is skipped
+for the rest of the session, and the same command continues on the
+next model/provider. A saved retired selection auto-switches to the
+live default. Raw provider payloads now stay in Settings →
+Diagnostics only — the main screen only ever shows plain language.
+
 ## What's new in v1.3.7 — rainbow border + subtitles
 
 While the agent is active (listening, thinking, working, or paused
