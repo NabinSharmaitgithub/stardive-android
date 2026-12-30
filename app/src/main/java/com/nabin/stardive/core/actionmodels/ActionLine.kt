@@ -14,7 +14,7 @@ sealed class AgentAction {
     data class Swipe(val direction: String) : AgentAction() // up/down/left/right
     data class SwipePoints(val x1: Int, val y1: Int, val x2: Int, val y2: Int) : AgentAction()
     data class Scroll(val direction: String) : AgentAction() // up/down
-    data class OpenApp(val name: String) : AgentAction()
+    data class OpenApp(val name: String, val searchQuery: String? = null) : AgentAction()
     object Home : AgentAction()
     object Back : AgentAction()
     object Recents : AgentAction()
@@ -42,7 +42,7 @@ sealed class AgentAction {
         is Swipe -> "Swipe $direction"
         is SwipePoints -> "Swipe ($x1,$y1) → ($x2,$y2)"
         is Scroll -> "Scroll $direction"
-        is OpenApp -> "Open $name"
+        is OpenApp -> if (searchQuery != null) "Open $name and search \"$searchQuery\"" else "Open $name"
         Home -> "Home"
         Back -> "Back"
         Recents -> "Recents"

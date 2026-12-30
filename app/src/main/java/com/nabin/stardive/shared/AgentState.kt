@@ -29,7 +29,21 @@ data class AgentUiState(
     val highlight: HighlightRect? = null,
     val modeLabel: String = "",
     val cursor: CursorState = CursorState(),
-    val overlayVisible: Boolean = false
+    val overlayVisible: Boolean = false,
+    /**
+     * Briefly true while the accessibility screenshot for the model
+     * is captured: border/cursor/subtitle/highlight hide so they do
+     * not appear in it (they are no longer FLAG_SECURE — see
+     * OverlayWindowLogic). The pill stays visible throughout.
+     */
+    val overlaysHiddenForScreenshot: Boolean = false,
+    /**
+     * Set by the 30s inactivity watchdog when it cancels a command:
+     * border/cursor/subtitle stay removed (pill keeps the plain
+     * message) until the next command starts, even though listening
+     * is restored in a Talk session.
+     */
+    val agentOverlaySuppressed: Boolean = false
 )
 
 data class HighlightRect(val left: Int, val top: Int, val right: Int, val bottom: Int, val label: String)

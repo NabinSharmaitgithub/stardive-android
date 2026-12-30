@@ -24,6 +24,15 @@ open class ProviderException(message: String, val statusCode: Int = 0,
  */
 object ProviderClient {
 
+    /** Live streaming connection, so Stop/watchdog can disconnect a
+     *  blocked read instead of waiting out the socket timeout. */
+    @Volatile private var activeConnection: HttpURLConnection? = null
+
+    fun cancelActiveRequest() {
+        runCatching { activeConnection?.disconnect() }
+        OpenRouterClient.cancelActiveRequest()
+    }
+
     suspend fun testConnection(
         spec: ProviderSpec, baseUrl: String, apiKey: String?, model: String
     ): String = withContext(Dispatchers.IO) {
@@ -67,6 +76,7 @@ object ProviderClient {
         systemPrompt: String,
         userPrompt: String,
         screenshotBase64: String?,
+        onProgress: () -> Unit = {},
         onLine: suspend (String) -> Boolean
     ): String = withContext(Dispatchers.IO) {
         when (spec.kind) {
@@ -77,16 +87,17 @@ object ProviderClient {
             ProviderSpec.Kind.OPENAI_COMPAT -> {
                 if (spec.id == "openrouter" && baseUrl == Providers.byId("openrouter").defaultBaseUrl) {
                     OpenRouterClient.streamActions(
-                        apiKey ?: "", model, systemPrompt, userPrompt, screenshotBase64, onLine
+                        apiKey ?: "", model, systemPrompt, userPrompt,
+                        screenshotBase64, onProgress, onLine
                     )
                 } else {
-                    streamOpenAiCompat(spec, baseUrl, apiKey, model, systemPrompt, userPrompt, screenshotBase64, onLine)
+                    streamOpenAiCompat(spec, baseUrl, apiKey, model, systemPrompt, userPrompt, screenshotBase64, onProgress, onLine)
                 }
             }
             ProviderSpec.Kind.ANTHROPIC ->
-                streamAnthropic(baseUrl, apiKey ?: "", model, systemPrompt, userPrompt, screenshotBase64, onLine)
+                streamAnthropic(baseUrl, apiKey ?: "", model, systemPrompt, userPrompt, screenshotBase64, onProgress, onLine)
             ProviderSpec.Kind.GEMINI ->
-                streamGemini(baseUrl, apiKey ?: "", model, systemPrompt, userPrompt, screenshotBase64, onLine)
+                streamGemini(baseUrl, apiKey ?: "", model, systemPrompt, userPrompt, screenshotBase64, onProgress, onLine)
         }
     }
 
@@ -109,6 +120,7 @@ object ProviderClient {
     private suspend fun streamOpenAiCompat(
         spec: ProviderSpec, baseUrl: String, apiKey: String?, model: String,
         systemPrompt: String, userPrompt: String, screenshotBase64: String?,
+        onProgress: () -> Unit,
         onLine: suspend (String) -> Boolean
     ): String {
         val content = JSONArray().apply {
@@ -128,7 +140,7 @@ object ProviderClient {
                 .put(JSONObject().put("role", "user").put("content", content)))
         val headers = mutableMapOf("Content-Type" to "application/json")
         if (!apiKey.isNullOrBlank()) headers["Authorization"] = "Bearer $apiKey"
-        return streamSse("$baseUrl/chat/completions", headers, payload.toString(), spec.label, onLine) { data ->
+        return streamSse("$baseUrl/chat/completions", headers, payload.toString(), spec.label, onProgress, onLine) { data ->
             runCatching {
                 JSONObject(data).optJSONArray("choices")?.optJSONObject(0)
                     ?.optJSONObject("delta")?.optString("content")
@@ -141,6 +153,7 @@ object ProviderClient {
     private suspend fun streamAnthropic(
         baseUrl: String, apiKey: String, model: String,
         systemPrompt: String, userPrompt: String, screenshotBase64: String?,
+        onProgress: () -> Unit,
         onLine: suspend (String) -> Boolean
     ): String {
         val content = JSONArray()
@@ -160,7 +173,7 @@ object ProviderClient {
             "x-api-key" to apiKey,
             "anthropic-version" to "2023-06-01"
         )
-        return streamSse("$baseUrl/messages", headers, payload.toString(), "Anthropic", onLine) { data ->
+        return streamSse("$baseUrl/messages", headers, payload.toString(), "Anthropic", onProgress, onLine) { data ->
             runCatching {
                 val obj = JSONObject(data)
                 if (obj.optString("type") == "content_block_delta") {
@@ -175,6 +188,7 @@ object ProviderClient {
     private suspend fun streamGemini(
         baseUrl: String, apiKey: String, model: String,
         systemPrompt: String, userPrompt: String, screenshotBase64: String?,
+        onProgress: () -> Unit,
         onLine: suspend (String) -> Boolean
     ): String {
         val parts = JSONArray().put(JSONObject().put("text", userPrompt))
@@ -195,7 +209,7 @@ object ProviderClient {
             "Content-Type" to "application/json",
             "x-goog-api-key" to apiKey
         )
-        return streamSse(url, headers, payload.toString(), "Gemini", onLine) { data ->
+        return streamSse(url, headers, payload.toString(), "Gemini", onProgress, onLine) { data ->
             runCatching {
                 val arr = JSONObject(data).optJSONArray("candidates")
                     ?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
@@ -212,6 +226,7 @@ object ProviderClient {
 
     private suspend fun streamSse(
         url: String, headers: Map<String, String>, body: String, label: String,
+        onProgress: () -> Unit,
         onLine: suspend (String) -> Boolean,
         deltaOf: (String) -> String
     ): String {
@@ -219,10 +234,11 @@ object ProviderClient {
             requestMethod = "POST"
             instanceFollowRedirects = false
             connectTimeout = 20_000
-            readTimeout = 90_000
+            readTimeout = 45_000
             doOutput = true
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
+        activeConnection = conn
         try {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
@@ -252,6 +268,7 @@ object ProviderClient {
                         }
                     val delta = deltaOf(data)
                     if (delta.isEmpty()) continue
+                    onProgress() // provider chunk = watchdog progress
                     full.append(delta)
                     lineBuffer.append(delta)
                     while (true) {
@@ -273,6 +290,7 @@ object ProviderClient {
         } catch (e: java.io.IOException) {
             throw ProviderException("$label network: ${e.message}", 0)
         } finally {
+            if (activeConnection === conn) activeConnection = null
             conn.disconnect()
         }
     }

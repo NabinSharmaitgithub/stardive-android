@@ -47,7 +47,9 @@ object RainbowBorderLogic {
      * is still on but nothing is listening or running any more.
      */
     fun isVisible(state: AgentUiState): Boolean =
-        state.listening || state.running || state.countdown > 0
+        !state.agentOverlaySuppressed &&
+            !state.overlaysHiddenForScreenshot &&
+            (state.listening || state.running || state.countdown > 0)
 
     /** Gradient rotation for a moment in time, 0..360 degrees. */
     fun rotationDegrees(elapsedMs: Long): Float {
@@ -70,9 +72,16 @@ object SubtitleLogic {
      *   and the bubble hides.
      */
     fun textFor(state: AgentUiState): String {
+        if (state.agentOverlaySuppressed ||
+            state.overlaysHiddenForScreenshot) return ""
         val raw = when {
             state.countdown > 0 ->
                 "${state.countdownLabel} in ${state.countdown}s"
+            // While the model thinks, keep the command itself on
+            // screen so it is obvious what is being worked on.
+            state.running && state.doing.startsWith("Thinking") &&
+                state.heard.isNotBlank() ->
+                "\u201c${state.heard}\u201d — ${state.doing}"
             state.running && state.doing.isNotBlank() -> state.doing
             state.listening && state.heard.isNotBlank() -> state.heard
             state.running && state.status.isNotBlank() -> state.status

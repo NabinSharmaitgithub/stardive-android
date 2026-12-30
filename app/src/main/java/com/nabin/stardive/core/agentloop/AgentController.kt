@@ -10,6 +10,8 @@ import com.nabin.stardive.core.actionmodels.LocalCommands
 import com.nabin.stardive.core.auth.AuthController
 import com.nabin.stardive.core.actionmodels.ProviderClient
 import com.nabin.stardive.shared.AgentMode
+import com.nabin.stardive.shared.AppLaunchLogic
+import com.nabin.stardive.shared.WatchdogLogic
 import com.nabin.stardive.shared.AppNotes
 import com.nabin.stardive.shared.DeciderHeuristic
 import com.nabin.stardive.shared.DemoScript
@@ -84,14 +86,76 @@ object AgentController {
     /** Last instant action, for "again" / "a little more". */
     @Volatile private var lastInstant: AgentAction? = null
 
+    /**
+     * Watchdog progress clock (v1.3.9): updated on every action
+     * executed, provider chunk, and state change. 30s without an
+     * update cancels the command gracefully (WatchdogLogic).
+     */
+    @Volatile private var lastProgressAtMs: Long = 0L
+
+    fun markProgress() {
+        lastProgressAtMs = System.currentTimeMillis()
+    }
+
+    /** Plain failure message from the last execute(), if any. */
+    @Volatile private var pendingFailureMessage: String? = null
+
+    /** True when the last OpenApp landed directly on search results. */
+    @Volatile private var lastOpenSearched: Boolean = false
+
+    /**
+     * 30s inactivity watchdog for one command job. On expiry:
+     * disconnect any hung provider read, cancel the job, remove
+     * border/cursor/subtitle (agentOverlaySuppressed until the next
+     * command), keep the pill with a plain message, and let the
+     * Talk session's onFinished restore Listening.
+     */
+    private fun startWatchdog(context: Context, watched: Job) {
+        scope.launch {
+            while (watched.isActive) {
+                delay(1_000)
+                if (!watched.isActive || job !== watched) return@launch
+                if (!WatchdogLogic.isStale(
+                        lastProgressAtMs, System.currentTimeMillis())) continue
+                val doing = AgentState.state.value.doing
+                DiagnosticsLog.log(
+                    "Watchdog: no progress for " +
+                        "${WatchdogLogic.INACTIVITY_TIMEOUT_MS / 1000}s " +
+                        "(doing=\"$doing\") — cancelling command",
+                    isError = true)
+                SessionLog.record("error",
+                    "Watchdog cancelled command after 30s without progress")
+                ProviderClient.cancelActiveRequest()
+                AgentState.update {
+                    it.copy(
+                        running = false, countdown = 0,
+                        doing = WatchdogLogic.TIMEOUT_MESSAGE,
+                        status = WatchdogLogic.TIMEOUT_MESSAGE,
+                        lastError = WatchdogLogic.TIMEOUT_MESSAGE,
+                        cursor = CursorState(), highlight = null,
+                        overlaysHiddenForScreenshot = false,
+                        agentOverlaySuppressed = true
+                    )
+                }
+                watched.cancel()
+                // Keep the pill up with the message; a Talk session
+                // keeps it anyway and resumes Listening via onFinished.
+                hideOverlaySoon(context, delayMs = 12_000)
+                return@launch
+            }
+        }
+    }
+
     fun stop(context: Context, reason: String = "Stopped") {
         sessionStopHook?.invoke()
+        ProviderClient.cancelActiveRequest()
         job?.cancel()
         job = null
         TtsSpeaker.stop()
         AgentState.update {
             it.copy(running = false, countdown = 0, doing = reason, status = reason,
-                cursor = CursorState(), highlight = null)
+                cursor = CursorState(), highlight = null,
+                overlaysHiddenForScreenshot = false)
         }
         DiagnosticsLog.log(reason)
         hideOverlaySoon(context)
@@ -106,10 +170,15 @@ object AgentController {
         val trimmed = goal.trim()
         if (trimmed.isBlank()) return
         val local = LocalCommands.match(trimmed)
+        markProgress()
+        pendingFailureMessage = null
+        lastOpenSearched = false
         AgentState.update {
             it.copy(
                 heard = trimmed,
                 lastError = "",
+                agentOverlaySuppressed = false,
+                overlaysHiddenForScreenshot = false,
                 utterances = (it.utterances + trimmed).takeLast(20)
             )
         }
@@ -131,20 +200,92 @@ object AgentController {
             onFinished?.invoke()
             return
         }
+        // Compound "open YouTube and search for free fire": open the
+        // app locally and instantly (verified foreground), instead
+        // of spending a model round just to open it. YouTube lands
+        // straight on search results; other apps hand the search
+        // remainder to the agent loop with the app already open.
+        // Background mode acts exactly like Drive here — it only
+        // differs in not bringing Stardive forward (AgentMode.acts).
+        val compound = AppLaunchLogic.parseOpenSearch(trimmed)
+        if (compound != null) {
+            job?.cancel()
+            OverlayService.start(context)
+            AgentState.update {
+                it.copy(running = true,
+                    doing = "Opening ${AppLaunchLogic.displayName(compound.appName)}…",
+                    status = "Working on: $trimmed", countdown = 0)
+            }
+            val compoundJob = scope.launch {
+                val result = execute(
+                    context,
+                    AgentAction.OpenApp(compound.appName, compound.query),
+                    emptyList(), trimmed)
+                when {
+                    result == Outcome.FAILED -> {
+                        val message = pendingFailureMessage
+                            ?: AppLaunchLogic.failureMessage(compound.appName)
+                        AgentState.update {
+                            it.copy(running = false, doing = message,
+                                status = message, lastError = message,
+                                cursor = CursorState(), highlight = null)
+                        }
+                        DiagnosticsLog.log(message, isError = true)
+                        hideOverlaySoon(context, delayMs = 12_000)
+                    }
+                    lastOpenSearched -> {
+                        val message = "Searched " +
+                            "${AppLaunchLogic.displayName(compound.appName)} " +
+                            "for \"${compound.query}\""
+                        AgentState.update {
+                            it.copy(running = false, doing = message,
+                                status = "Done: $message")
+                        }
+                        DiagnosticsLog.log(message)
+                        hideOverlaySoon(context)
+                    }
+                    else -> runAgentLoop(
+                        context,
+                        "Search for \"${compound.query}\" in " +
+                            "${AppLaunchLogic.displayName(compound.appName)} " +
+                            "(${AppLaunchLogic.displayName(compound.appName)} " +
+                            "is already open)")
+                }
+            }
+            job = compoundJob
+            startWatchdog(context, compoundJob)
+            compoundJob.invokeOnCompletion { onFinished?.invoke() }
+            return
+        }
         if (local != null) {
             // stop/home/scroll/back run locally with no model call.
             job?.cancel()
+            OverlayService.start(context)
+            AgentState.update {
+                it.copy(running = true, doing = local.describe(),
+                    status = "Working on: $trimmed", countdown = 0)
+            }
             val localJob = scope.launch {
-                OverlayService.start(context)
                 val action = if (local is AgentAction.RepeatLast) {
                     lastInstant ?: AgentAction.Scroll("down")
                 } else local
                 if (local !is AgentAction.RepeatLast) lastInstant = local
-                execute(context, action, emptyList(), trimmed)
-                AgentState.update {
-                    it.copy(running = false, doing = local.describe(), status = "Done: ${local.describe()}")
+                val result = execute(context, action, emptyList(), trimmed)
+                if (result == Outcome.FAILED) {
+                    val message = pendingFailureMessage
+                        ?: "Couldn't do that — try again."
+                    AgentState.update {
+                        it.copy(running = false, doing = message,
+                            status = message, lastError = message,
+                            cursor = CursorState(), highlight = null)
+                    }
+                    hideOverlaySoon(context, delayMs = 12_000)
+                } else {
+                    AgentState.update {
+                        it.copy(running = false, doing = local.describe(), status = "Done: ${local.describe()}")
+                    }
+                    hideOverlaySoon(context)
                 }
-                hideOverlaySoon(context)
             }
             job = localJob
             localJob.invokeOnCompletion { onFinished?.invoke() }
@@ -152,8 +293,16 @@ object AgentController {
         }
 
         job?.cancel()
+        // Pill/border/subtitle up BEFORE any provider call, showing
+        // the command, so there is never a silent black/blank wait.
+        OverlayService.start(context)
+        AgentState.update {
+            it.copy(running = true, doing = "Thinking…",
+                status = "Working on: $trimmed", countdown = 0)
+        }
         val loopJob = scope.launch { runAgentLoop(context, trimmed) }
         job = loopJob
+        startWatchdog(context, loopJob)
         loopJob.invokeOnCompletion { onFinished?.invoke() }
     }
 
@@ -203,7 +352,9 @@ object AgentController {
 
         fun failEarly(message: String) {
             AgentState.update {
-                it.copy(running = false, doing = message, status = message, lastError = message)
+                it.copy(running = false, doing = message, status = message,
+                    lastError = message, cursor = CursorState(),
+                    highlight = null, overlaysHiddenForScreenshot = false)
             }
             DiagnosticsLog.log(message, isError = true)
             if (settings.ttsEnabled) TtsSpeaker.speak(context, message, settings.voiceLanguage)
@@ -333,9 +484,22 @@ object AgentController {
                         delay(150); waited += 150
                     }
                 }
+                // Overlays are not FLAG_SECURE any more (that made
+                // recordings black), so hide border/cursor/subtitle/
+                // highlight briefly for the model screenshot, then
+                // restore them. The pill stays visible throughout.
                 val screenshot = if (settings.includeScreenshot) {
-                    service.screenshotBase64()
+                    AgentState.update {
+                        it.copy(overlaysHiddenForScreenshot = true) }
+                    try {
+                        delay(150) // let WindowManager detach them
+                        service.screenshotBase64()
+                    } finally {
+                        AgentState.update {
+                            it.copy(overlaysHiddenForScreenshot = false) }
+                    }
                 } else null
+                markProgress() // observation complete = progress
 
                 val (screenW, screenH) = service.displaySize()
                 val note = AppNotes.noteFor(service.foregroundPackage, settings.appNotes)
@@ -373,9 +537,12 @@ object AgentController {
                         AgentState.update { it.copy(doing = "Thinking…") }
                         val inferStart = System.currentTimeMillis()
                         val actionsBefore = actionsThisRound
-                        // Watchdog: a hung provider must not leave Talk
-                        // stuck on Thinking forever.
-                        val reply = kotlinx.coroutines.withTimeoutOrNull(75_000) {
+                        // Round cap 45s even if chunks keep arriving;
+                        // the 30s inactivity watchdog fires first when
+                        // nothing arrives at all (v1.3.9, was 75s).
+                        markProgress()
+                        val reply = kotlinx.coroutines.withTimeoutOrNull(
+                            WatchdogLogic.PROVIDER_ROUND_TIMEOUT_MS) {
                             ProviderClient.streamActions(
                                 spec = spec,
                                 baseUrl = settings.effectiveBaseUrl(),
@@ -383,8 +550,10 @@ object AgentController {
                                 model = model,
                                 systemPrompt = PromptBuilder.systemPrompt(),
                                 userPrompt = userPrompt,
-                                screenshotBase64 = screenshot
+                                screenshotBase64 = screenshot,
+                                onProgress = { markProgress() }
                             ) { line ->
+                                markProgress()
                                 val action = ActionParser.parseLine(line)
                                     ?: return@streamActions true
                                 actionsThisRound++
@@ -399,8 +568,10 @@ object AgentController {
                                     }
                                     Outcome.FAILED -> {
                                         roundOutcome = Outcome.FAILED
-                                        finalMessage = (action as? AgentAction.Fail)?.reason
-                                            ?: "Could not complete"
+                                        finalMessage =
+                                            (action as? AgentAction.Fail)?.reason
+                                                ?: pendingFailureMessage
+                                                ?: "Could not complete"
                                     }
                                     Outcome.ABORTED -> {
                                         roundOutcome = Outcome.ABORTED
@@ -411,7 +582,9 @@ object AgentController {
                                 roundOutcome == Outcome.CONTINUE
                             }
                         } ?: throw ProviderException(
-                            "${spec.label} timeout: no reply in 75s", 504)
+                            "${spec.label} timeout: no reply in " +
+                                "${WatchdogLogic.PROVIDER_ROUND_TIMEOUT_MS / 1000}s",
+                            504)
                         if (actionsThisRound == actionsBefore &&
                             roundOutcome == Outcome.CONTINUE) {
                             throw ProviderException(
@@ -521,6 +694,7 @@ object AgentController {
                     }
                     break@routeLoop
                 }
+                markProgress() // provider switch = progress
                 triedProviders += next
                 val nextModel = ProviderFailover.defaultModelFor(next)
                 val switchMsg = "$plain — switched to " +
@@ -600,7 +774,9 @@ object AgentController {
                 countdown = 0,
                 doing = finalMessage,
                 status = if (isError) finalMessage else "Done: $finalMessage",
-                lastError = if (isError) finalMessage else it.lastError
+                lastError = if (isError) finalMessage else it.lastError,
+                cursor = CursorState(), highlight = null,
+                overlaysHiddenForScreenshot = false
             )
         }
         DiagnosticsLog.log(finalMessage, isError = isError)
@@ -624,6 +800,7 @@ object AgentController {
         elements: List<ScreenElement>,
         goal: String
     ): Outcome {
+        markProgress()
         val service = StardiveAccessibilityService.instance
         val settings = SettingsStore(context).load()
         val label = labelFor(action, elements)
@@ -704,6 +881,7 @@ object AgentController {
         if (SafetyGate.needsCountdown(risk, settings.skipCountdown, settings.countdownSeconds)) {
             AgentState.countdownCancelled = false
             for (remaining in settings.countdownSeconds downTo 1) {
+                markProgress()
                 AgentState.update {
                     it.copy(countdown = remaining, countdownLabel = description, doing = description)
                 }
@@ -752,8 +930,22 @@ object AgentController {
             is AgentAction.SwipePoints ->
                 service!!.swipe(action.x1, action.y1, action.x2, action.y2)
             is AgentAction.Scroll -> service!!.scrollDirection(action.direction)
-            is AgentAction.OpenApp -> service!!.openAppByName(action.name).also {
-                if (!it) DiagnosticsLog.log("App not found: ${action.name}", isError = true)
+            is AgentAction.OpenApp -> {
+                // Verified launch: known package -> label query ->
+                // web fallback, foreground polled ~6s with one retry.
+                val result = service!!.openAppVerified(
+                    action.name, action.searchQuery)
+                lastOpenSearched = result.searched
+                markProgress()
+                if (!result.success) {
+                    pendingFailureMessage = result.message
+                    DiagnosticsLog.log(
+                        "Open ${action.name} failed: ${result.message} " +
+                            "(package=${result.packageName ?: "?"}, " +
+                            "foreground=${service.currentForegroundPackage() ?: "?"})",
+                        isError = true)
+                }
+                result.success
             }
             AgentAction.Home -> service!!.goHome()
             AgentAction.Back -> service!!.goBack()
@@ -779,14 +971,16 @@ object AgentController {
 
         SessionLog.record(if (ok) "result" else "error", description,
             System.currentTimeMillis() - dispatchStart)
+        markProgress()
         if (!ok) {
             DiagnosticsLog.log("Action failed: $description", isError = true)
         }
         AgentState.update { it.copy(highlight = null) }
+        if (!ok && action is AgentAction.OpenApp) return Outcome.FAILED
         // Settle time so the next action/round sees the new screen.
         delay(
             when (action) {
-                is AgentAction.OpenApp -> 1600
+                is AgentAction.OpenApp -> 800
                 is AgentAction.TypeText -> 500
                 else -> 650
             }
@@ -888,9 +1082,9 @@ object AgentController {
         return runCatching { camera.setTorchMode(id, on); true }.getOrDefault(false)
     }
 
-    private fun hideOverlaySoon(context: Context) {
+    private fun hideOverlaySoon(context: Context, delayMs: Long = 4000) {
         scope.launch {
-            delay(4000)
+            delay(delayMs)
             val state = AgentState.state.value
             if (!state.running && !state.listening && !state.sessionActive && state.countdown == 0) {
                 OverlayService.stop(context)

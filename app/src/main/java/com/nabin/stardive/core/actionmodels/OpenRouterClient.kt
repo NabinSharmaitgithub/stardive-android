@@ -22,6 +22,12 @@ class OpenRouterException(message: String, statusCode: Int = 0,
 object OpenRouterClient {
     private const val BASE = "https://openrouter.ai/api/v1"
 
+    @Volatile private var activeConnection: HttpURLConnection? = null
+
+    fun cancelActiveRequest() {
+        runCatching { activeConnection?.disconnect() }
+    }
+
     suspend fun testConnection(apiKey: String): String = withContext(Dispatchers.IO) {
         val conn = (URL("$BASE/auth/key").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -62,6 +68,7 @@ object OpenRouterClient {
         systemPrompt: String,
         userPrompt: String,
         screenshotBase64: String?,
+        onProgress: () -> Unit = {},
         onLine: suspend (String) -> Boolean
     ): String = withContext(Dispatchers.IO) {
         val content = JSONArray().apply {
@@ -109,13 +116,14 @@ object OpenRouterClient {
             requestMethod = "POST"
             instanceFollowRedirects = false
             connectTimeout = 20_000
-            readTimeout = 90_000
+            readTimeout = 45_000
             doOutput = true
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("HTTP-Referer", "https://github.com/DanielOu1208/stardive")
             setRequestProperty("X-Title", "Stardive for Android")
         }
+        activeConnection = conn
         try {
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
@@ -148,6 +156,7 @@ object OpenRouterClient {
                             ?.optString("content")
                     }.getOrNull().orEmpty()
                     if (delta.isEmpty()) continue
+                    onProgress() // provider chunk = watchdog progress
                     full.append(delta)
                     lineBuffer.append(delta)
                     // Flush every complete line to the executor immediately.
@@ -172,6 +181,7 @@ object OpenRouterClient {
         } catch (e: java.io.IOException) {
             throw OpenRouterException("OpenRouter network: ${e.message}", 0)
         } finally {
+            if (activeConnection === conn) activeConnection = null
             conn.disconnect()
         }
     }

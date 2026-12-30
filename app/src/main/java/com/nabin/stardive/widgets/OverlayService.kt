@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
@@ -31,6 +30,7 @@ import com.nabin.stardive.shared.CompanionPose
 import com.nabin.stardive.shared.CursorPhase
 import com.nabin.stardive.shared.CursorSize
 import com.nabin.stardive.shared.CursorStyle
+import com.nabin.stardive.shared.OverlayWindowLogic
 import com.nabin.stardive.shared.RainbowBorderLogic
 import com.nabin.stardive.shared.SettingsStore
 import com.nabin.stardive.shared.SubtitleLogic
@@ -309,18 +309,8 @@ class OverlayService : Service() {
         }
         pill = root
 
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
+        val params = overlayParams(
+            OverlayWindowLogic.spec(OverlayWindowLogic.Kind.PILL)
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
@@ -372,6 +362,14 @@ class OverlayService : Service() {
             }
     }
 
+    /** True while border/cursor/subtitle/highlight must be off
+     *  screen: model-screenshot capture, or after the watchdog
+     *  cancelled a command (until the next command). */
+    private fun stateHiddenForCapture(): Boolean {
+        val state = AgentState.state.value
+        return state.overlaysHiddenForScreenshot || state.agentOverlaySuppressed
+    }
+
     /** Freefall companion: border box around the target element. */
     private fun updateHighlight(rect: com.nabin.stardive.shared.HighlightRect?) {
         if (!canDrawOverlays(this)) return
@@ -383,6 +381,11 @@ class OverlayService : Service() {
             return
         }
         val density = resources.displayMetrics.density
+        if (stateHiddenForCapture()) {
+            highlightView?.let { runCatching { wm.removeView(it) } }
+            highlightView = null
+            return
+        }
         val view = highlightView ?: View(this).apply {
             background = GradientDrawable().apply {
                 setColor(Color.argb(36, 242, 101, 52))
@@ -390,21 +393,11 @@ class OverlayService : Service() {
                 cornerRadius = 12 * density
             }
         }.also { highlightView = it }
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        }
-        val params = WindowManager.LayoutParams(
+        val params = overlayParams(OverlayWindowLogic.spec(
+            OverlayWindowLogic.Kind.HIGHLIGHT,
             (rect.right - rect.left).coerceAtLeast(24),
-            (rect.bottom - rect.top).coerceAtLeast(24),
-            type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_SECURE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
+            (rect.bottom - rect.top).coerceAtLeast(24)
+        )).apply {
             gravity = Gravity.TOP or Gravity.START
             x = rect.left; y = rect.top
         }
@@ -416,8 +409,9 @@ class OverlayService : Service() {
 
     /** Agent cursor / companion. Robot + Web Hero stay visible for
      *  the whole session posing per state; teardrop/dot appear while
-     *  acting. Non-touchable and FLAG_SECURE so it does not block
-     *  touches and stays out of screenshots sent to the model. */
+     *  acting. Non-touchable and NOT FLAG_SECURE (v1.3.9 — secure
+     *  overlays render black in recordings); hidden briefly during
+     *  the model screenshot capture instead. */
     private fun updateCursor(state: AgentUiState) {
         if (!canDrawOverlays(this)) return
         val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
@@ -438,14 +432,18 @@ class OverlayService : Service() {
         val sessionCompanion = CompanionLogic.showsCompanionWhenIdle(style) &&
             (state.sessionActive || state.running || state.listening ||
                 state.countdown > 0)
-        if (!showCursor || (!cursor.visible && !sessionCompanion)) {
+        if (state.overlaysHiddenForScreenshot ||
+            state.agentOverlaySuppressed ||
+            !showCursor || (!cursor.visible && !sessionCompanion)) {
             cursorView?.let { runCatching { wm.removeView(it) } }
             cursorView = null
             return
         }
         val density = resources.displayMetrics.density
         val size = (220 * density).toInt()
-        val view = cursorView ?: CursorView(this).also { cursorView = it }
+        val view = cursorView ?: CursorView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }.also { cursorView = it }
         // Acting: window centred on the target so the fingertip /
         // web-line lands exactly there. Idle companion: parked at the
         // top-right under the pill.
@@ -460,19 +458,9 @@ class OverlayService : Service() {
         view.pose = pose
         view.level = state.level
         view.invalidate()
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        }
-        val params = WindowManager.LayoutParams(
-            size, size, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_SECURE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
+        val params = overlayParams(OverlayWindowLogic.spec(
+            OverlayWindowLogic.Kind.CURSOR, size, size
+        )).apply {
             gravity = Gravity.TOP or Gravity.START
             x = targetX - size / 2
             y = targetY - size / 2
@@ -1209,13 +1197,33 @@ class OverlayService : Service() {
         }
 
     /**
+     * LayoutParams from the pure OverlayWindowLogic spec. No overlay
+     * window is FLAG_SECURE (v1.3.9): a secure full-screen border
+     * rendered as an opaque black layer in screen recordings even
+     * though its centre is transparent on the device. Overlays can
+     * therefore appear in screenshots; AgentController hides
+     * border/cursor/subtitle/highlight briefly during the model
+     * screenshot capture instead. The pill stays visible throughout.
+     */
+    private fun overlayParams(
+        spec: OverlayWindowLogic.Spec
+    ): WindowManager.LayoutParams =
+        WindowManager.LayoutParams(
+            spec.width, spec.height, overlayType(), spec.flags, spec.format
+        ).apply { alpha = spec.alpha }
+
+    /**
      * Animated rainbow border around the inside perimeter of the
      * screen while the agent is active (listening / thinking /
      * working / countdown), like the Bhavishya reference videos.
      * Full-screen but FLAG_NOT_TOUCHABLE, so it can never block a
-     * tap, swipe or accessibility action; FLAG_SECURE keeps it out
-     * of screenshots sent to the model. No overlay permission means
-     * no border and no crash — the pill already logs that case.
+     * tap, swipe or accessibility action, with a transparent centre
+     * (only the edge stroke is drawn). NOT FLAG_SECURE (v1.3.9):
+     * a secure full-screen layer renders as opaque black in screen
+     * recordings/screenshots, which hid the whole screen in the
+     * user's recording. It is hidden briefly during the model
+     * screenshot capture instead. No overlay permission means no
+     * border and no crash — the pill already logs that case.
      */
     private fun updateBorder(state: AgentUiState) {
         if (!canDrawOverlays(this)) {
@@ -1225,6 +1233,14 @@ class OverlayService : Service() {
         }
         val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
+        if (state.overlaysHiddenForScreenshot ||
+            state.agentOverlaySuppressed) {
+            // Capture/watchdog hide is immediate — no fade, so the
+            // border cannot leak into the model screenshot.
+            borderView?.let { runCatching { wm.removeView(it) } }
+            borderView = null
+            return
+        }
         if (!RainbowBorderLogic.isVisible(state)) {
             // Fade out, then detach; the view stops its frame loop
             // on detach so nothing animates while hidden.
@@ -1234,19 +1250,13 @@ class OverlayService : Service() {
             }
             return
         }
-        val view = borderView ?: RainbowBorderView(this).also { borderView = it }
+        val view = borderView ?: RainbowBorderView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }.also { borderView = it }
         view.beginFadeIn()
         if (view.parent == null) {
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                overlayType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_SECURE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
+            val params = overlayParams(
+                OverlayWindowLogic.spec(OverlayWindowLogic.Kind.BORDER)
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0; y = 0
@@ -1273,7 +1283,8 @@ class OverlayService : Service() {
      * flipped below the character near the top edge. When no
      * character is on screen (cursor styles that only appear while
      * acting, or cursor off) it sits centred under the pill.
-     * Non-touchable and FLAG_SECURE like the rest of the overlay.
+     * Non-touchable and NOT FLAG_SECURE like the rest of the
+     * overlay (v1.3.9); hidden briefly during model screenshots.
      */
     private fun updateSubtitle(state: AgentUiState) {
         if (!canDrawOverlays(this)) {
@@ -1313,7 +1324,9 @@ class OverlayService : Service() {
             characterHalf = 0
         }
         val bubbleWidth = minOf(dp(340), screenW - dp(32)).coerceAtLeast(dp(160))
-        val view = subtitleView ?: SubtitleView(this).also { subtitleView = it }
+        val view = subtitleView ?: SubtitleView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }.also { subtitleView = it }
         val bubbleHeight = view.measureHeight(text, bubbleWidth)
         val margin = dp(12)
         val left = SubtitleLogic.bubbleLeft(anchorX, bubbleWidth, screenW, margin)
@@ -1328,14 +1341,9 @@ class OverlayService : Service() {
             tailCenterX = SubtitleLogic.tailCenterX(anchorX, left, bubbleWidth, dp(28)),
             flippedBelow = placement.flippedBelow
         )
-        val params = WindowManager.LayoutParams(
-            bubbleWidth, bubbleHeight, overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_SECURE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
+        val params = overlayParams(OverlayWindowLogic.spec(
+            OverlayWindowLogic.Kind.SUBTITLE, bubbleWidth, bubbleHeight
+        )).apply {
             gravity = Gravity.TOP or Gravity.START
             x = left; y = placement.top
         }

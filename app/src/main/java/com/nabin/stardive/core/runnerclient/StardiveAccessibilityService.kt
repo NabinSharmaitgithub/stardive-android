@@ -19,8 +19,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.nabin.stardive.shared.AccessibilityHealthState
 import com.nabin.stardive.shared.AccessibilityHealthStore
 import com.nabin.stardive.shared.AccessibilityHealthLogic
+import com.nabin.stardive.shared.AppLaunchLogic
 import com.nabin.stardive.shared.DiagnosticsLog
 import com.nabin.stardive.core.actionmodels.ScreenElement
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
@@ -403,28 +405,199 @@ class StardiveAccessibilityService : AccessibilityService() {
     fun goRecents(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_RECENTS) }
         .getOrDefault(false)
 
-    /** Launch an app by (partial, case-insensitive) display name. */
-    fun openAppByName(name: String): Boolean =
-        runCatching { openAppByNameInternal(name) }
-            .onFailure { AccessibilityHealthStore.recordCrash(this, "openAppByName", it) }
-            .getOrDefault(false)
+    /** Result of a verified app launch (v1.3.9). */
+    data class OpenAppResult(
+        val success: Boolean,
+        /** True when a search deep link landed (YouTube results). */
+        val searched: Boolean = false,
+        val packageName: String? = null,
+        /** Plain-language message for the pill/UI on failure. */
+        val message: String = ""
+    )
 
-    private fun openAppByNameInternal(name: String): Boolean {
+    /** Package actually in the foreground right now, if readable. */
+    fun currentForegroundPackage(): String? =
+        runCatching { rootInActiveWindow?.packageName?.toString() }
+            .getOrNull() ?: foregroundPackage
+
+    /**
+     * Launch an app and VERIFY it reached the foreground (v1.3.9).
+     * Order: known package map (getLaunchIntentForPackage) -> launcher
+     * label query -> YouTube-search web fallback. Each launch polls
+     * the foreground package for up to ~3s and is retried once
+     * (~6s total) because HyperOS can silently block background
+     * pop-up launches; startActivity alone proves nothing.
+     * With [searchQuery] on YouTube, deep-links straight to search
+     * results in the app, falling back to the web results page.
+     */
+    suspend fun openAppVerified(
+        name: String, searchQuery: String? = null
+    ): OpenAppResult {
+        return try {
+            openAppVerifiedInternal(name, searchQuery)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AccessibilityHealthStore.recordCrash(this, "openAppVerified", e)
+            DiagnosticsLog.log(
+                "Open ${AppLaunchLogic.displayName(name)} failed: " +
+                    "${e.javaClass.simpleName}: ${e.message}", isError = true)
+            OpenAppResult(false, message = AppLaunchLogic.failureMessage(name))
+        }
+    }
+
+    private suspend fun openAppVerifiedInternal(
+        name: String, searchQuery: String?
+    ): OpenAppResult {
         val pm: PackageManager = packageManager
+        val display = AppLaunchLogic.displayName(name)
+        val known = AppLaunchLogic.candidatesFor(name)
+
+        // YouTube + query: straight into in-app search results.
+        if (searchQuery != null && AppLaunchLogic.isYouTube(name)) {
+            val yt = "com.google.android.youtube"
+            if (pm.getLaunchIntentForPackage(yt) != null) {
+                val deepLink = Intent(
+                    Intent.ACTION_VIEW,
+                    android.net.Uri.parse(AppLaunchLogic.youtubeSearchUrl(searchQuery))
+                ).setPackage(yt)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (launchAndVerify(deepLink, setOf(yt), display)) {
+                    return OpenAppResult(true, searched = true, packageName = yt)
+                }
+                DiagnosticsLog.log(
+                    "YouTube search deep link did not reach foreground; " +
+                        "trying plain launch, then web fallback", isError = true)
+            }
+        }
+
+        // 1) Known packages first.
+        for (pkg in known) {
+            val launch = pm.getLaunchIntentForPackage(pkg) ?: continue
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            if (launchAndVerify(launch, setOf(pkg), display)) {
+                return OpenAppResult(true, packageName = pkg)
+            }
+            // Installed but never came forward: do not try the next
+            // candidate variant blindly — that is the HyperOS block.
+            // A YouTube search still gets its web fallback.
+            if (searchQuery != null && AppLaunchLogic.isYouTube(name)) {
+                return youtubeWebFallback(name, searchQuery)
+            }
+            return OpenAppResult(false, packageName = pkg,
+                message = AppLaunchLogic.failureMessage(name))
+        }
+
+        // 2) Launcher label query (exact, then partial both ways).
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, 0)
-        val wanted = name.trim().lowercase()
-        val match = apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase() == wanted
-        } ?: apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase().contains(wanted)
-        } ?: apps.firstOrNull {
-            wanted.contains(it.loadLabel(pm).toString().lowercase())
-        } ?: return false
-        val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(launch)
-        return true
+        val wanted = AppLaunchLogic.normalise(name)
+        fun labelOf(info: android.content.pm.ResolveInfo) =
+            AppLaunchLogic.normalise(info.loadLabel(pm).toString())
+        val match = apps.firstOrNull { labelOf(it) == wanted }
+            ?: apps.firstOrNull { labelOf(it).contains(wanted) && wanted.isNotBlank() }
+            ?: apps.firstOrNull {
+                labelOf(it).isNotBlank() && wanted.contains(labelOf(it))
+            }
+        if (match != null) {
+            val pkg = match.activityInfo.packageName
+            val launch = pm.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                if (launchAndVerify(launch, setOf(pkg), display)) {
+                    return OpenAppResult(true, packageName = pkg)
+                }
+                return OpenAppResult(false, packageName = pkg,
+                    message = AppLaunchLogic.failureMessage(name))
+            }
+        }
+
+        // 3) YouTube search web fallback (app missing/blocked).
+        if (searchQuery != null && AppLaunchLogic.isYouTube(name)) {
+            return youtubeWebFallback(name, searchQuery)
+        }
+
+        DiagnosticsLog.log("App not found: $name", isError = true)
+        return OpenAppResult(false,
+            message = AppLaunchLogic.notFoundMessage(name))
+    }
+
+    /** Open YouTube search results in the browser; verified by
+     *  leaving Stardive / the previous foreground app. */
+    private suspend fun youtubeWebFallback(
+        name: String, searchQuery: String
+    ): OpenAppResult {
+        val web = Intent(
+            Intent.ACTION_VIEW,
+            android.net.Uri.parse(AppLaunchLogic.youtubeSearchUrl(searchQuery))
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val before = currentForegroundPackage()
+        DiagnosticsLog.log("YouTube web search fallback for \"$searchQuery\"")
+        return if (launchAndVerify(web, emptySet(), "YouTube (web)",
+                acceptAnyExcept = setOf(packageName, before ?: ""))) {
+            OpenAppResult(true, searched = true,
+                packageName = currentForegroundPackage())
+        } else {
+            OpenAppResult(false, message = AppLaunchLogic.failureMessage(name))
+        }
+    }
+
+    /**
+     * Start [intent] and poll the foreground package (250ms steps,
+     * ~3s), retrying the launch once (~6s total). Success when the
+     * foreground is in [expected], or — web fallback — any package
+     * other than [acceptAnyExcept]. Already-foreground counts.
+     */
+    private suspend fun launchAndVerify(
+        intent: Intent,
+        expected: Set<String>,
+        display: String,
+        acceptAnyExcept: Set<String> = emptySet()
+    ): Boolean {
+        fun arrived(): Boolean {
+            val fg = currentForegroundPackage() ?: return false
+            return if (expected.isNotEmpty()) {
+                AppLaunchLogic.isForeground(expected, fg)
+            } else {
+                fg.isNotBlank() && fg !in acceptAnyExcept
+            }
+        }
+        if (arrived()) {
+            DiagnosticsLog.log("$display already in foreground " +
+                "(${currentForegroundPackage()})")
+            return true
+        }
+        repeat(2) { attempt ->
+            val started = runCatching { startActivity(intent) }
+                .onFailure {
+                    DiagnosticsLog.log(
+                        "startActivity for $display failed " +
+                            "(attempt ${attempt + 1}): ${it.message}",
+                        isError = true)
+                }.isSuccess
+            DiagnosticsLog.log(
+                "Launching $display (attempt ${attempt + 1}, " +
+                    "startActivity ok=$started, foreground=" +
+                    "${currentForegroundPackage() ?: "?"})")
+            var waitedMs = 0
+            while (waitedMs < 3_000) {
+                delay(250); waitedMs += 250
+                if (arrived()) {
+                    DiagnosticsLog.log(
+                        "$display verified in foreground " +
+                            "(${currentForegroundPackage()}) after " +
+                            "${attempt * 3_000 + waitedMs}ms")
+                    return true
+                }
+            }
+            DiagnosticsLog.log(
+                "$display not in foreground after attempt ${attempt + 1} " +
+                    "(foreground=${currentForegroundPackage() ?: "?"})",
+                isError = attempt == 1)
+        }
+        return false
     }
 
     companion object {

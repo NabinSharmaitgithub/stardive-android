@@ -68,6 +68,45 @@ Privacy policy: [docs/privacy-policy.md](docs/privacy-policy.md)
 
 
 
+## What's new in v1.3.9 — black-recording fix, verified app opening, 30s watchdog
+
+Fixes the recording where "open YouTube and search for free fire"
+(Background mode) showed a black screen for 38s+ with the mic on
+and no pill/cursor/border/subtitles: the full-screen rainbow
+border window carried `FLAG_SECURE`, so screen recordings rendered
+the whole layer opaque black even though its centre is transparent
+on the device (cursor/subtitle were secure too). **No overlay
+window is `FLAG_SECURE` any more** — border, cursor, subtitle,
+highlight and pill all use translucent, transparent-background,
+non-touchable (pill excepted) windows from a unit-tested
+`OverlayWindowLogic`. Trade-off: overlays can now appear in
+screenshots/recordings (that is the point — you can see what the
+agent is doing); to keep them out of the screenshot sent to the
+model, border/cursor/subtitle/highlight hide briefly during that
+capture and come straight back. The pill stays visible throughout,
+and the subtitle now shows your command while the model thinks.
+
+Opening apps is verified now: known packages first (YouTube,
+WhatsApp, Chrome, Gmail, Maps, Play Store, Settings, Camera,
+Calculator variants, …) via `getLaunchIntentForPackage`, then a
+launcher-label query, then a YouTube-search web fallback. Each
+launch polls the foreground package for ~3s and retries once
+(~6s total); if the app never comes forward you get a plain
+"Couldn't open YouTube — check HyperOS background pop-up
+permission…" instead of silence. "Open YouTube and search for
+free fire" is parsed locally and opens YouTube straight into its
+search results with no model round; other "open X and search Y"
+commands open X first, then the agent continues the search.
+Background mode acts exactly like Drive (it only avoids bringing
+Stardive forward).
+
+A 30s inactivity watchdog replaces the old 75s provider wait: no
+action executed, provider chunk, or state change for 30s cancels
+the command gracefully — border/cursor/subtitle are removed, the
+pill keeps a plain "took too long with no progress" message, and
+Listening is restored in a Talk session. A single provider round
+is capped at 45s even if chunks keep arriving.
+
 ## What's new in v1.3.8 — retired-model fix, no raw errors
 
 Fixes a real phone bug: NVIDIA retired both Llama 3.2 vision models
@@ -90,8 +129,8 @@ edge; it hides when idle/done. A white subtitle bubble above the
 floating character shows your live transcript while listening and
 the agent's narration/status while it works, following the
 character and flipping/clamping at screen edges. Both are
-non-touchable overlays and stay out of screenshots sent to the
-model. Preview both in Settings → Test floating window.
+non-touchable overlays. (Since v1.3.9 they are not FLAG_SECURE —
+see above — and hide briefly during the model screenshot.) Preview both in Settings → Test floating window.
 
 ## What's new in v1.3.6 — provider error resilience
 
@@ -225,8 +264,9 @@ head-tilt/crouch/sitting, pointing/flying working pose with click
 ripple from the fingertip, leaning scroll with trail, two-hand
 typing, sitting paused, error shake with "!", thumbs-up done, and
 palm-out / fists risky-confirm. The state pill, fly-to-target
-animation, target highlight, non-touchable window and FLAG_SECURE
-(out of model screenshots) are unchanged. **Test floating window**
+animation, target highlight and non-touchable window are
+unchanged; since v1.3.9 overlays are not FLAG_SECURE (black
+recordings) and hide briefly during the model screenshot instead. **Test floating window**
 now tours Listening → Thinking → Working → Done in the chosen style.
 
 These are original Stardive characters. They are not affiliated
